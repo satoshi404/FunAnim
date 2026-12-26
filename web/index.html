@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080a12">
+  <title>FunAnim — animes em um só lugar</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="logo" href="#/" aria-label="FunAnim, ir para o início">Fun<span>Anim</span></a>
+
+    <form id="form-busca" class="busca" role="search" autocomplete="off">
+      <svg class="busca-icone" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path>
+      </svg>
+      <input id="campo-busca" type="search" name="q" placeholder="Buscar anime..." aria-label="Buscar anime" maxlength="100" required>
+      <button type="submit" class="busca-btn">Buscar</button>
+    </form>
+
+    <nav class="acoes" aria-label="Conta e favoritos">
+      <a class="fav-link" href="#/favoritos" aria-label="Meus favoritos">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7.5-4.6-10-9.2C.3 8.4 2.3 4.5 6 4.5c2.2 0 3.8 1.2 6 3.3 2.2-2.1 3.8-3.3 6-3.3 3.7 0 5.7 3.9 4 7.3-2.5 4.6-10 9.2-10 9.2z"></path></svg>
+        <span id="fav-contador" class="fav-contador" hidden>0</span>
+      </a>
+      <button id="btn-perfil" class="perfil-btn" type="button" aria-label="Abrir perfil">
+        <span id="perfil-avatar-topo" class="avatar avatar-sm"></span>
+        <span id="perfil-nome-topo" class="perfil-nome">Visitante</span>
+      </button>
+    </nav>
+  </header>
+
+  <main id="conteudo">
+    <!-- Página inicial: lançamentos recentes por gênero -->
+    <section id="view-home" class="view" hidden>
+      <div id="hero" class="hero" hidden></div>
+      <div id="generos-chips" class="chips" role="tablist" aria-label="Filtrar por gênero"></div>
+      <div id="discover-linhas" class="linhas"></div>
+      <p id="home-carregando" class="estado">Carregando lançamentos recentes...</p>
+      <div id="home-erro" class="estado" hidden></div>
+    </section>
+
+    <!-- Resultados da busca -->
+    <section id="view-busca" class="view" hidden>
+      <div class="view-topo">
+        <button class="btn-voltar" type="button" data-voltar>← Início</button>
+        <h1 id="busca-titulo" class="titulo-view">Busca</h1>
+      </div>
+      <p id="busca-info" class="subtitulo"></p>
+      <div id="busca-grade" class="grade"></div>
+      <p id="busca-carregando" class="estado" hidden>Buscando animes...</p>
+      <div id="busca-vazio" class="estado" hidden></div>
+    </section>
+
+    <!-- Lista de favoritos -->
+    <section id="view-favoritos" class="view" hidden>
+      <div class="view-topo">
+        <button class="btn-voltar" type="button" data-voltar>← Início</button>
+        <h1 class="titulo-view">Meus favoritos</h1>
+      </div>
+      <p id="favoritos-info" class="subtitulo"></p>
+      <div id="favoritos-grade" class="grade"></div>
+      <div id="favoritos-vazio" class="estado" hidden>
+        <div class="estado-icone">♡</div>
+        <p>Você ainda não favoritou nenhum anime.</p>
+        <a class="btn btn-primario" href="#/">Explorar lançamentos</a>
+      </div>
+    </section>
+
+    <!-- Detalhes do anime: player, episódios e comentários -->
+    <section id="view-anime" class="view" hidden>
+      <div id="anime-conteudo"></div>
+      <p id="anime-carregando" class="estado">Carregando detalhes...</p>
+    </section>
+  </main>
+
+  <footer class="rodape">
+    <p>FunAnim · seus animes, seus favoritos, do seu jeito.</p>
+  </footer>
+
+  <!-- Janela de perfil -->
+  <dialog id="dlg-perfil" class="dlg" aria-labelledby="dlg-perfil-titulo">
+    <form id="form-perfil" class="dlg-conteudo" method="dialog" novalidate>
+      <h2 id="dlg-perfil-titulo">Seu perfil</h2>
+      <p class="dlg-dica">O nome e a foto aparecem nos seus comentários e favoritos. Tudo fica salvo neste navegador.</p>
+
+      <div class="perfil-edicao">
+        <div id="perfil-avatar-preview" class="avatar avatar-xl"></div>
+        <div class="perfil-edicao-botoes">
+          <label class="btn btn-ghost" for="campo-foto">Escolher foto</label>
+          <input id="campo-foto" type="file" accept="image/*" hidden>
+          <button id="btn-remover-foto" class="btn btn-ghost" type="button">Remover foto</button>
+        </div>
+      </div>
+
+      <label class="campo">
+        <span>Nome</span>
+        <input id="campo-nome" type="text" maxlength="30" placeholder="Como você quer ser chamado?" required>
+      </label>
+
+      <div class="dlg-acoes">
+        <button id="btn-cancelar-perfil" class="btn btn-ghost" type="button">Cancelar</button>
+        <button class="btn btn-primario" type="submit">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
