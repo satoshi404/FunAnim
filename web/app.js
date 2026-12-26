@@ -719,7 +719,14 @@
       if (!url) { tentarProxima("Endereço de vídeo inválido."); return; }
       avisoEl.hidden = true;
       const Hls = window.Hls;
-      if (Hls && typeof Hls.isSupported === "function" && Hls.isSupported()) {
+      // Streams marcados como is_m3u8=false (ex.: MP4 do AnimeHeaven) tocam direto no <video>.
+      const ehHls = stream.is_m3u8 === true || (stream.is_m3u8 !== false && /\.m3u8/i.test(url));
+      if (!ehHls) {
+        video.src = url;
+        video.addEventListener("error", () => tentarProxima("A fonte “" + (stream.site_name || "atual") + "” falhou."), { once: true });
+        const p = video.play();
+        if (p && typeof p.catch === "function") p.catch(() => { /* autoplay bloqueado */ });
+      } else if (Hls && typeof Hls.isSupported === "function" && Hls.isSupported()) {
         const player = new Hls({ maxBufferLength: 30 });
         hls = player;
         player.on(Hls.Events.ERROR, (_ev, data) => {
