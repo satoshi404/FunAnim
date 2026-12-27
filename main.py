@@ -1336,6 +1336,9 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
     
     # Sinopse
     synopsis = af_anime.get("synopsis")
+    audio = af_anime.get("audio")
+    if audio:
+        synopsis = (synopsis or "") + "\n\nÁudio: " + audio
     
     # Imagem
     image_url = af_anime.get("posterSrc")
