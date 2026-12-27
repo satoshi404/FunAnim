@@ -831,9 +831,9 @@ async def _get_anime(anime_id: str) -> Optional[AnimeInfo]:
                     hero = data.get("hero", {})
                     if hero:
                         ai = _af_to_animeinfo(hero)
-                        episodes = data.get("episodes", [])
-                        if episodes:
-                            ai.episodes = len(episodes)
+                        ep_count = len(_af_episode_map(data))
+                        if ep_count:
+                            ai.episodes = ep_count
                         ai.last_updated = datetime.now()
                         anime_cache[anime_id] = ai
                         return ai
@@ -975,17 +975,9 @@ async def get_episode_streams(
                 if details:
                     data = details.get("data", details) if isinstance(details, dict) else details
                     if isinstance(data, dict) and data.get("episodes"):
-                        ep_map = {}
-                        for ep in data["episodes"]:
-                            if isinstance(ep, dict) and ep.get("number") and ep.get("id"):
-                                try:
-                                    ep_map[int(float(ep["number"]))] = str(ep["id"])
-                                except (ValueError, TypeError):
-                                    ep_map[str(ep["number"])] = str(ep["id"])
-                        _af_episode_cache.setdefault(anime_id, {})
-                        _af_episode_cache[anime_id].update(ep_map)
-                        if episode_number in ep_map:
-                            ep_id = ep_map[episode_number]
+                        ep_map = _af_episode_map(data)
+                        _af_episode_cache[anime_id] = ep_map
+                        ep_id = ep_map.get(episode_number)
             except Exception as err:
                 logger.error(f"AnimeFire episode lookup error: {err}")
         if not ep_id:
@@ -1308,9 +1300,9 @@ class AnimeFireClient:
                 browser="chrome",
                 delay=5,
             )
+            # Sem User-Agent próprio: o cloudscraper já envia o UA do navegador.
             headers = {
-                "User-Agent": "Mozilla/5.0 (compatible; FunAnim/1.0)",
-                "Accept": "application/json",
+                "Accept": "application/json, text/plain, */*",
                 "Referer": "https://animefire.io/",
                 "Origin": "https://animefire.io",
                 "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.7",
@@ -1333,13 +1325,13 @@ class AnimeFireClient:
         return await asyncio.to_thread(self._sync_get_json, path, **kwargs)
 
     async def get_popular(self, page: int = 1) -> List[dict]:
-        data = await self._get_json("/animes", params={"page": str(page), "v": "3"})
+        data = await self._get_json("/animes", params={"page": str(page)})
         if data and "data" in data:
             return data["data"]
         return []
 
     async def search(self, query: str, limit: int = 24) -> List[dict]:
-        data = await self._get_json("/animes/pesquisar", params={"q": query, "limit": str(limit), "page": "1", "v": "3"})
+        data = await self._get_json("/animes/pesquisar", params={"q": query, "limit": str(limit), "page": "1"})
         if data:
             if isinstance(data, list):
                 return data[:limit]
@@ -1350,10 +1342,10 @@ class AnimeFireClient:
         return []
 
     async def get_details(self, slug: str) -> Optional[dict]:
-        return await self._get_json(f"/anime/{slug}", params={"v": "3"})
+        return await self._get_json(f"/anime/{slug}")
 
     async def get_episode_streams(self, slug: str, episode: str) -> List[dict]:
-        data = await self._get_json(f"/episode/{episode}", params={"v": "3"})
+        data = await self._get_json(f"/episode/{episode}")
         if data and "data" in data:
             return data["data"].get("streams", [])
         return []
@@ -1433,6 +1425,20 @@ def _af_status(status: str) -> str:
 
 _af_episode_cache: Dict[str, Dict[int, str]] = {}
 
+def _af_episode_map(data: dict) -> Dict[int, str]:
+    """Mapeia número sequencial do episódio (1..N) para o ID no AnimeFire.
+    A API reinicia a numeração em cada temporada (Black Clover S2 volta ao Ep. 1),
+    então ordenamos por temporada/número e usamos a posição como número global."""
+    eps = data.get("episodes") or []
+    valid = [e for e in eps if isinstance(e, dict) and e.get("id")]
+    def _key(e):
+        try:
+            return (int(e.get("season") or 0), int(float(e.get("number") or 0)))
+        except (ValueError, TypeError):
+            return (0, 0)
+    valid.sort(key=_key)
+    return {i + 1: str(e["id"]) for i, e in enumerate(valid)}
+
 def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
     """Converte dados do animefire para o formato AnimeInfo."""
     # Gêneros - animefire já tem como lista
@@ -1485,6 +1491,9 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
 async def _buscar_animefire_popular(limit: int = 12) -> List[AnimeInfo]:
     try:
         items = await animefire.get_popular(page=1)
+        # Seção "Dublados": prioriza animes com áudio dublado na página atual.
+        dubbed = [i for i in items if "dublado" in str(i.get("audio", "")).lower()]
+        items = dubbed or items
         animes = []
         for item in items[:limit]:
             ai = _af_to_animeinfo(item)
