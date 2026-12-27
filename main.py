@@ -821,6 +821,25 @@ async def _get_anime(anime_id: str) -> Optional[AnimeInfo]:
     cached = anime_cache.get(anime_id)
     if cached and is_fresh(cached.last_updated, 3600):
         return cached
+    # AnimeFire IDs don't contain a colon (they are slugs)
+    if ":" not in anime_id:
+        try:
+            details = await animefire.get_details(anime_id)
+            if details:
+                data = details.get("data", details) if isinstance(details, dict) else details
+                if isinstance(data, dict):
+                    hero = data.get("hero", {})
+                    if hero:
+                        ai = _af_to_animeinfo(hero)
+                        episodes = data.get("episodes", [])
+                        if episodes:
+                            ai.episodes = len(episodes)
+                        ai.last_updated = datetime.now()
+                        anime_cache[anime_id] = ai
+                        return ai
+        except Exception as e:
+            logger.error(f"AnimeFire get_anime error: {e}")
+        return None
     p = _provider_for(anime_id)
     if p is None:
         return None
@@ -943,6 +962,69 @@ async def get_episode_streams(
     include_fallback: bool = Query(True, description="Incluir streams de fallback")
 ):
     """Obtém streams para um episódio específico."""
+    # AnimeFire IDs não contêm dois-pontos (são slugs)
+    if ":" not in anime_id:
+        # Buscar o ID do episódio na AnimeFire
+        ep_id = None
+        cache_key_map = f"_af_map_{anime_id}"
+        if anime_id in _af_episode_cache and episode_number in _af_episode_cache[anime_id]:
+            ep_id = _af_episode_cache[anime_id][episode_number]
+        else:
+            try:
+                details = await animefire.get_details(anime_id)
+                if details:
+                    data = details.get("data", details) if isinstance(details, dict) else details
+                    if isinstance(data, dict) and data.get("episodes"):
+                        ep_map = {}
+                        for ep in data["episodes"]:
+                            if isinstance(ep, dict) and ep.get("number") and ep.get("id"):
+                                try:
+                                    ep_map[int(float(ep["number"]))] = str(ep["id"])
+                                except (ValueError, TypeError):
+                                    ep_map[str(ep["number"])] = str(ep["id"])
+                        _af_episode_cache.setdefault(anime_id, {})
+                        _af_episode_cache[anime_id].update(ep_map)
+                        if episode_number in ep_map:
+                            ep_id = ep_map[episode_number]
+            except Exception as err:
+                logger.error(f"AnimeFire episode lookup error: {err}")
+        if not ep_id:
+            raise HTTPException(status_code=404, detail="Episode not found in AnimeFire")
+        try:
+            af_streams = await animefire.get_episode_streams(anime_id, ep_id)
+            streams: List[StreamSource] = []
+            for s in af_streams:
+                url = s.get("url") if isinstance(s, dict) else None
+                if not url:
+                    continue
+                audio = s.get("audio", "")
+                site_name = "AnimeFire:" + ("Dublado" if audio == "dublado" else "Legendado")
+                streams.append(
+                    StreamSource(
+                        site_name=site_name,
+                        url=url,
+                        is_m3u8=".m3u8" in url,
+                        quality=[audio or "auto"],
+                        servers=[],
+                        last_checked=datetime.now(),
+                    )
+                )
+            if streams:
+                episode_cache[f"{anime_id}_ep{episode_number}"] = (datetime.now(), streams)
+            streaming = AnimeEpisodeStreaming(
+                anime_id=anime_id,
+                episode_number=episode_number,
+                streams=streams,
+                fallback_streams=streams[1:] if include_fallback else [],
+                primary_stream=streams[0] if streams else None,
+                all_sources_available=bool(streams),
+                last_scraped=datetime.now(),
+            )
+            return streaming.to_dict()
+        except Exception as e:
+            logger.error(f"AnimeFire streams error: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+    # Lógica existente para Consumet/Anivault
     anime = await _get_anime(anime_id)
     if not anime:
         raise HTTPException(status_code=404, detail="Anime not found")
@@ -1214,20 +1296,41 @@ class AnimeFireClient:
     def __init__(self):
         self.base = ANIMEFIRE_BASE
 
+    def _sync_get_json(self, path: str, **kwargs) -> Optional[dict]:
+        import cloudscraper
+        from urllib.parse import urlencode
+        try:
+            proxy = None
+            proxy_env = os.getenv("ANIMEFIRE_PROXY")
+            if proxy_env:
+                proxy = {"http": proxy_env, "https": proxy_env}
+            scraper = cloudscraper.create_scraper(
+                browser="chrome",
+                delay=5,
+            )
+            headers = {
+                "User-Agent": "Mozilla/5.0 (compatible; FunAnim/1.0)",
+                "Accept": "application/json",
+                "Referer": "https://animefire.io/",
+                "Origin": "https://animefire.io",
+                "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.7",
+            }
+            url = self.base + path
+            params = kwargs.get("params")
+            if params:
+                url = url + "?" + urlencode(params)
+            req = scraper.get(url, headers=headers, proxies=proxy, timeout=30)
+            if req.status_code == 200:
+                return req.json()
+            logger.warning("AnimeFire: HTTP %s para %s", req.status_code, path)
+            return None
+        except Exception as e:
+            logger.error("AnimeFire client error: %s", e)
+            return None
+
     async def _get_json(self, path: str, **kwargs) -> Optional[dict]:
-        import aiohttp
-        async with aiohttp.ClientSession() as session:
-            try:
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (compatible; FunAnim/1.0)",
-                    "Accept": "application/json",
-                }
-                async with session.get(self.base + path, headers=headers, **kwargs) as resp:
-                    if resp.status == 200:
-                        return await resp.json()
-                    return None
-            except Exception:
-                return None
+        import asyncio
+        return await asyncio.to_thread(self._sync_get_json, path, **kwargs)
 
     async def get_popular(self, page: int = 1) -> List[dict]:
         data = await self._get_json("/animes", params={"page": str(page), "v": "3"})
@@ -1236,7 +1339,7 @@ class AnimeFireClient:
         return []
 
     async def search(self, query: str, limit: int = 24) -> List[dict]:
-        data = await self._get_json("/animes/pesquisar", params={"q": query, "limit": str(limit), "page": "1"})
+        data = await self._get_json("/animes/pesquisar", params={"q": query, "limit": str(limit), "page": "1", "v": "3"})
         if data:
             if isinstance(data, list):
                 return data[:limit]
@@ -1247,10 +1350,10 @@ class AnimeFireClient:
         return []
 
     async def get_details(self, slug: str) -> Optional[dict]:
-        return await self._get_json(f"/anime/{slug}")
+        return await self._get_json(f"/anime/{slug}", params={"v": "3"})
 
     async def get_episode_streams(self, slug: str, episode: str) -> List[dict]:
-        data = await self._get_json(f"/episode/{episode}")
+        data = await self._get_json(f"/episode/{episode}", params={"v": "3"})
         if data and "data" in data:
             return data["data"].get("streams", [])
         return []
@@ -1328,6 +1431,8 @@ def _af_status(status: str) -> str:
         return "Airing"
     return "Unknown"
 
+_af_episode_cache: Dict[str, Dict[int, str]] = {}
+
 def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
     """Converte dados do animefire para o formato AnimeInfo."""
     # Gêneros - animefire já tem como lista
@@ -1345,8 +1450,8 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
     if audio:
         synopsis = (synopsis or "") + "\n\nÁudio: " + audio
     
-    # Imagem
-    image_url = af_anime.get("posterSrc")
+    # Imagem (campo JSON é poster_src, não posterSrc)
+    image_url = af_anime.get("poster_src")
     
     # Número de episódios (aproximado a partir de details)
     episodes = af_anime.get("episodes", 0)
@@ -1354,7 +1459,7 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
         episodes = 0
     
     # Ano
-    published_at = af_anime.get("publishedAt")
+    published_at = af_anime.get("published_at")
     year = None
     if published_at:
         try:
