@@ -906,21 +906,28 @@ async def search_animes(
                     continue
                 seen |= keys
                 merged[anime.id] = anime
-        # Buscar também no animefire (animes dublados/legendados)
+        # Buscar também no animefire (animes dublados/legendados).
+        # Mantém os resultados do AnimeFire mesmo quando o título já existe em outro
+        # provedor: o AnimeFire tem dublado/legendado, então é uma fonte diferente.
+        af_list: List[AnimeInfo] = []
         try:
             af_items = await animefire.search(q, limit=limit + offset)
+            af_seen: set = set()
             for item in af_items:
                 ai = _af_to_animeinfo(item)
-                keys = _title_keys(ai)
-                if keys & seen:
+                if not ai.id or ai.id in af_seen:
                     continue
-                seen |= keys
+                af_seen.add(ai.id)
                 ai.last_updated = datetime.now()
+                af_list.append(ai)
                 merged[ai.id] = ai
         except Exception as e:
             logger.error(f"Search error (animefire): {e}")
 
-        results = list(merged.values())[:limit + offset]
+        # AnimeFire vem primeiro para não ser cortado pelo limite de resultados.
+        af_ids = {a.id for a in af_list}
+        results = af_list + [a for aid, a in merged.items() if aid not in af_ids]
+        results = results[:limit + offset]
         page = results[offset:offset + limit]
         for anime in page:
             anime.last_updated = datetime.now()
