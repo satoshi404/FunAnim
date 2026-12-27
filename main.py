@@ -27,10 +27,10 @@ from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from pathlib import Path as FilePath
 from typing import Optional, List, Dict, Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
-from fastapi import FastAPI, HTTPException, Path, Query
+from fastapi import FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -964,6 +964,7 @@ async def get_anime_details(anime_id: str):
 
 @app.get("/anime/{anime_id}/episode/{episode_number}/streams")
 async def get_episode_streams(
+    request: Request,
     anime_id: str = Path(..., description="ID do anime"),
     episode_number: int = Path(..., ge=1, description="Número do episódio"),
     include_fallback: bool = Query(True, description="Incluir streams de fallback")
@@ -998,11 +999,20 @@ async def get_episode_streams(
                     continue
                 audio = s.get("audio", "")
                 site_name = "AnimeFire:" + ("Dublado" if audio == "dublado" else "Legendado")
+                stream_url = url
+                is_hls = ".m3u8" in url
+                # O CDN do AnimeFire entrega uma playlist HLS fMP4 com cara de imagem
+                # (.jpg). Passamos pelo proxy do backend para mandar Referer/Origin e
+                # evitar CORS; o hls.js lê a playlist e os segmentos daqui.
+                if _af_is_cdn_url(url):
+                    base_url = str(request.base_url).rstrip("/")
+                    stream_url = base_url + "/animefire/hls?url=" + quote(url, safe="")
+                    is_hls = True
                 streams.append(
                     StreamSource(
                         site_name=site_name,
-                        url=url,
-                        is_m3u8=".m3u8" in url,
+                        url=stream_url,
+                        is_m3u8=is_hls,
                         quality=[audio or "auto"],
                         servers=[],
                         last_checked=datetime.now(),
@@ -1239,17 +1249,22 @@ async def discover_animes():
         if grouped.get(genre)
     ]
 
-    # Adicionar animes dublados do animefire como seção extra
+    # Seções do AnimeFire: dublados e legendados (o site tem os dois).
     try:
-        af_animes = await _buscar_animefire_popular(limit=12)
-        if af_animes:
-            sections.append({
-                "key": "dublados",
-                "name": "Dublados (AnimeFire)",
-                "animes": [a.to_dict() for a in af_animes],
-            })
+        af_secoes = await _buscar_animefire_secoes()
+        for key, name in (
+            ("dublados", "Dublados (AnimeFire)"),
+            ("legendados", "Legendados (AnimeFire)"),
+        ):
+            lista = af_secoes.get(key) or []
+            if lista:
+                sections.append({
+                    "key": key,
+                    "name": name,
+                    "animes": [a.to_dict() for a in lista],
+                })
     except Exception as e:
-        logger.error(f"Erro ao buscar animefire popular: {e}")
+        logger.error(f"Erro ao buscar AnimeFire: {e}")
 
     payload = {
         "season": season,
@@ -1337,6 +1352,23 @@ class AnimeFireClient:
             return data["data"]
         return []
 
+    async def get_catalog(self, page: int = 1) -> Optional[dict]:
+        """Página crua do catálogo /animes (inclui meta com total e última página)."""
+        return await self._get_json("/animes", params={"page": str(page)})
+
+    async def get_popular_all(self, pages: int = 5) -> List[dict]:
+        """Busca várias páginas do catálogo em paralelo e remove IDs repetidos."""
+        parts = await asyncio.gather(*(self.get_popular(p) for p in range(1, pages + 1)))
+        items: List[dict] = []
+        seen: set = set()
+        for part in parts:
+            for item in part:
+                iid = item.get("id") if isinstance(item, dict) else None
+                if iid and iid not in seen:
+                    seen.add(iid)
+                    items.append(item)
+        return items
+
     async def search(self, query: str, limit: int = 24) -> List[dict]:
         data = await self._get_json("/animes/pesquisar", params={"q": query, "limit": str(limit), "page": "1"})
         if data:
@@ -1357,6 +1389,33 @@ class AnimeFireClient:
             return data["data"].get("streams", [])
         return []
 
+    def _sync_fetch_bytes(self, url: str) -> Optional[tuple]:
+        """Baixa uma URL do CDN de vídeo (playlist/segmento) com os headers do AnimeFire."""
+        import cloudscraper
+        try:
+            proxy = None
+            proxy_env = os.getenv("ANIMEFIRE_PROXY")
+            if proxy_env:
+                proxy = {"http": proxy_env, "https": proxy_env}
+            scraper = cloudscraper.create_scraper(browser="chrome", delay=5)
+            headers = {
+                "Accept": "*/*",
+                "Referer": "https://animefire.io/",
+                "Origin": "https://animefire.io",
+                "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.7",
+            }
+            req = scraper.get(url, headers=headers, proxies=proxy, timeout=30)
+            if req.status_code != 200:
+                logger.warning("AnimeFire CDN: HTTP %s para %s", req.status_code, url[:100])
+                return None
+            return (req.content, req.headers.get("Content-Type", ""))
+        except Exception as e:
+            logger.error("AnimeFire CDN error: %s", e)
+            return None
+
+    async def fetch_bytes(self, url: str) -> Optional[tuple]:
+        return await asyncio.to_thread(self._sync_fetch_bytes, url)
+
 
 # Create global client
 animefire = AnimeFireClient()
@@ -1367,12 +1426,81 @@ async def animefire_shutdown():
     pass  # Cliente aiohttp é criado por sessão
 
 
+_AF_CDN_HOSTS = ("akumast.net",)
+
+
+def _af_is_cdn_url(url: str) -> bool:
+    """Confere se a URL é do CDN de vídeo do AnimeFire (https em akumast.net)."""
+    try:
+        u = urlparse(url)
+    except Exception:
+        return False
+    return u.scheme == "https" and u.hostname in _AF_CDN_HOSTS
+
+
+@app.get("/animefire/hls")
+async def animefire_hls(request: Request, url: str = Query(..., description="URL do CDN do AnimeFire")):
+    """Proxy do CDN de vídeo do AnimeFire: reescreve a playlist HLS e repassa segmentos."""
+    if not _af_is_cdn_url(url):
+        raise HTTPException(status_code=400, detail="URL não suportada")
+    fetched = await animefire.fetch_bytes(url)
+    if not fetched:
+        raise HTTPException(status_code=502, detail="CDN do AnimeFire não respondeu")
+    body, content_type = fetched
+    head = body[:300].lstrip().decode("utf-8", "ignore")
+    if head.startswith("#EXTM3U"):
+        base_url = str(request.base_url).rstrip("/")
+
+        def proxied(target: str) -> str:
+            return base_url + "/animefire/hls?url=" + quote(urljoin(url, target), safe="")
+
+        out: List[str] = []
+        for line in body.decode("utf-8", "ignore").splitlines():
+            s = line.strip()
+            if s.startswith("#"):
+                out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + proxied(m.group(1)) + '"', line))
+            elif s:
+                out.append(proxied(s))
+        return Response(content="\n".join(out), media_type="application/vnd.apple.mpegurl")
+    return Response(content=body, media_type=content_type or "video/mp4")
+
+
 @app.get("/animefire/popular")
 async def animefire_popular(page: int = 1):
     """Popular anime do AnimeFire"""
     try:
         items = await animefire.get_popular(page)
         return {"animes": items, "source": "animefire"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/animefire/catalogo")
+async def animefire_catalogo(page: int = Query(1, ge=1, description="Página do catálogo (30 animes por página)")):
+    """Catálogo completo do AnimeFire, paginado (o site tem ~117 páginas)."""
+    try:
+        raw = await animefire.get_catalog(page)
+        items = raw.get("data") if isinstance(raw, dict) else None
+        if not isinstance(items, list):
+            raise HTTPException(status_code=502, detail="AnimeFire não respondeu")
+        meta = raw.get("meta") or {}
+        animes = []
+        for item in items:
+            ai = _af_to_animeinfo(item)
+            if not ai.id:
+                continue
+            ai.last_updated = datetime.now()
+            anime_cache[ai.id] = ai
+            animes.append(ai.to_dict())
+        return {
+            "page": meta.get("current_page", page),
+            "last_page": meta.get("last_page"),
+            "total": meta.get("total"),
+            "animes": animes,
+            "source": "animefire",
+        }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1494,23 +1622,31 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
         year=year,
     )
 
-# Função para buscar populares do animefire e converter
-async def _buscar_animefire_popular(limit: int = 12) -> List[AnimeInfo]:
+AF_DISCOVER_PAGES = 5  # 5 páginas x 30 = até 150 animes por seção
+
+
+async def _buscar_animefire_secoes(pages: int = AF_DISCOVER_PAGES) -> Dict[str, List[AnimeInfo]]:
+    """Busca várias páginas do catálogo AnimeFire e separa em Dublados e Legendados.
+    Animes com áudio "Dublado & Legendado" entram nas duas listas."""
     try:
-        items = await animefire.get_popular(page=1)
-        # Seção "Dublados": prioriza animes com áudio dublado na página atual.
-        dubbed = [i for i in items if "dublado" in str(i.get("audio", "")).lower()]
-        items = dubbed or items
-        animes = []
-        for item in items[:limit]:
-            ai = _af_to_animeinfo(item)
-            ai.last_updated = datetime.now()
-            anime_cache[ai.id] = ai
-            animes.append(ai)
-        return animes
+        items = await animefire.get_popular_all(pages=pages)
     except Exception as e:
-        logger.error(f"Erro ao buscar animefire popular: {e}")
-        return []
+        logger.error(f"Erro ao buscar catálogo AnimeFire: {e}")
+        return {}
+    dublados: List[AnimeInfo] = []
+    legendados: List[AnimeInfo] = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        audio = str(item.get("audio", "")).lower()
+        ai = _af_to_animeinfo(item)
+        ai.last_updated = datetime.now()
+        anime_cache[ai.id] = ai
+        if "dublado" in audio:
+            dublados.append(ai)
+        if "legendado" in audio:
+            legendados.append(ai)
+    return {"dublados": dublados, "legendados": legendados}
 
 
 # ==================== SITE (ARQUIVOS ESTÁTICOS) ====================
