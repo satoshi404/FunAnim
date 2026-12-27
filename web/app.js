@@ -11,6 +11,9 @@
     perfil: "funanim.perfil",
     favoritos: "funanim.favoritos",
     comentarios: "funanim.comentarios.", // + id do anime
+    progresso: "funanim.progresso",
+    vistos: "funanim.vistos",
+    audio: "funanim.audio",
   };
   const PERFIL_PADRAO = { nome: "Visitante", avatar: "" };
   const LIMITE_COMENTARIO = 1000;
@@ -46,8 +49,26 @@
     return bruto.filter((f) => f && typeof f.id === "string" && typeof f.title === "string");
   }
 
+  function limparProgresso(bruto) {
+    if (!Array.isArray(bruto)) return [];
+    return bruto.filter((p) => p && typeof p.id === "string" && typeof p.title === "string" && Number.isInteger(p.ep) && p.ep >= 1);
+  }
+
+  function limparVistos(bruto) {
+    const out = {};
+    if (!bruto || typeof bruto !== "object" || Array.isArray(bruto)) return out;
+    for (const [k, v] of Object.entries(bruto)) {
+      if (Array.isArray(v)) out[k] = [...new Set(v.map(Number).filter((n) => Number.isInteger(n) && n >= 1))];
+    }
+    return out;
+  }
+
   let perfil = limparPerfil(lerConfig(CHAVES.perfil, PERFIL_PADRAO));
   let favoritos = limparFavoritos(lerConfig(CHAVES.favoritos, []));
+  let progresso = limparProgresso(lerConfig(CHAVES.progresso, []));
+  let vistos = limparVistos(lerConfig(CHAVES.vistos, {}));
+  const audioSalvo = lerConfig(CHAVES.audio, "");
+  let audioPreferido = typeof audioSalvo === "string" ? audioSalvo : "";
 
   // ===================== Textos e traduções =====================
   const GENEROS_PT = {
@@ -299,6 +320,115 @@
     if (span) span.textContent = ativo ? "Favoritado" : "Favoritar";
   }
 
+  // ===================== Continuar assistindo e áudio preferido =====================
+  const MAX_PROGRESSO = 30;
+  const LIMIAR_FIM = 0.92; // 92% do vídeo conta como episódio visto
+
+  function formatarTempo(segundos) {
+    const s = Math.max(0, Math.floor(Number(segundos) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return h + "h " + String(m).padStart(2, "0") + "min";
+    return m + ":" + String(r).padStart(2, "0");
+  }
+
+  const acharProgresso = (id) => progresso.find((p) => p.id === id) || null;
+
+  function salvarProgresso(anime, ep, tempo, duracao) {
+    if (!anime || !anime.id || !Number.isInteger(ep) || ep < 1) return false;
+    const registro = {
+      id: anime.id,
+      title: anime.title || "Sem título",
+      image_url: anime.image_url || null,
+      ep,
+      tempo: Math.max(0, Number(tempo) || 0),
+      duracao: Math.max(0, Number(duracao) || 0),
+      atualizado_em: new Date().toISOString(),
+    };
+    const i = progresso.findIndex((p) => p.id === anime.id);
+    if (i >= 0) progresso[i] = registro;
+    else progresso.unshift(registro);
+    progresso.sort((a, b) => String(b.atualizado_em).localeCompare(String(a.atualizado_em)));
+    if (progresso.length > MAX_PROGRESSO) progresso.length = MAX_PROGRESSO;
+    return gravarConfig(CHAVES.progresso, progresso);
+  }
+
+  function removerProgresso(id) {
+    const antes = progresso.length;
+    progresso = progresso.filter((p) => p.id !== id);
+    if (progresso.length !== antes) gravarConfig(CHAVES.progresso, progresso);
+    if (rotaAtual.secao === "" || rotaAtual.secao === "home") renderContinuar();
+  }
+
+  function marcarVisto(animeId, ep) {
+    if (!animeId || !Number.isInteger(ep) || ep < 1) return;
+    const atual = new Set(vistos[animeId] || []);
+    if (atual.has(ep)) return;
+    atual.add(ep);
+    vistos[animeId] = [...atual].sort((a, b) => a - b);
+    gravarConfig(CHAVES.vistos, vistos);
+  }
+
+  const ehVisto = (animeId, ep) => Array.isArray(vistos[animeId]) && vistos[animeId].includes(ep);
+
+  function indiceAudioPreferido(lista) {
+    if (!audioPreferido) return 0;
+    const i = lista.findIndex((s) => tipoAudioStream(s) === audioPreferido);
+    return i >= 0 ? i : 0;
+  }
+
+  function renderContinuar() {
+    const el = $("#continuar-linha");
+    if (!el) return;
+    const itens = progresso.filter((p) => p && p.id && p.title);
+    if (!itens.length) {
+      el.hidden = true;
+      el.replaceChildren();
+      return;
+    }
+    el.hidden = false;
+    const cards = itens.map((p) => {
+      const total = Number(p.duracao) || 0;
+      const tempo = Math.max(0, Number(p.tempo) || 0);
+      const pct = total > 0 ? Math.min(100, Math.round((tempo / total) * 100)) : 0;
+      const detalhe = tempo > 0
+        ? "Aos " + formatarTempo(tempo) + (pct ? " · " + pct + "%" : "")
+        : "Episódio " + p.ep + " · começar";
+      const btnRemover = h("button", { class: "card-remover", type: "button", "aria-label": "Remover " + p.title + " de continuar assistindo", title: "Remover" }, "✕");
+      btnRemover.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        removerProgresso(p.id);
+        mostrarToast("Removido de continuar assistindo");
+      });
+      const card = h("article", { class: "card card-continuar", tabindex: "0", role: "link", "aria-label": "Continuar " + p.title + ", episódio " + p.ep },
+        h("div", { class: "card-poster" },
+          imagemOuFallback(p.image_url, p.title),
+          h("span", { class: "card-ep" }, "Ep " + p.ep),
+          btnRemover,
+          h("div", { class: "card-progresso", "aria-hidden": "true" }, h("span", { style: { width: pct + "%" } }))
+        ),
+        h("h3", { class: "card-titulo", title: p.title }, p.title),
+        h("p", { class: "card-meta" }, detalhe)
+      );
+      const abrir = () => { location.hash = "#/anime/" + encodeURIComponent(p.id) + "/ep/" + p.ep; };
+      card.addEventListener("click", (ev) => { if (!ev.target.closest(".card-remover")) abrir(); });
+      card.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); abrir(); }
+      });
+      return card;
+    });
+    el.replaceChildren(
+      h("section", { class: "linha", "aria-label": "Continuar assistindo" },
+        h("div", { class: "linha-topo" },
+          h("h2", { class: "linha-titulo" }, "Continuar assistindo"),
+          h("span", { class: "linha-qtde" }, cards.length === 1 ? "1 anime" : cards.length + " animes")
+        ),
+        h("div", { class: "carrossel" }, cards)
+      )
+    );
+  }
+
   // ===================== Cards =====================
   function metaCurta(anime) {
     const partes = [];
@@ -433,6 +563,7 @@
   }
 
   function renderHome() {
+    renderContinuar();
     const carregandoEl = $("#home-carregando");
     const erroEl = $("#home-erro");
     const chipsEl = $("#generos-chips");
@@ -662,8 +793,25 @@
     return streamsRotulos[i] || "atual";
   }
   let hls = null;
+  let timerProximo = null;
+  let proxElAtual = null;
+  let salvarProgressoAgora = null;
+  let acaoPendenteAnime = null;
+
+  function limparTimerProximo() {
+    if (timerProximo) { clearInterval(timerProximo); timerProximo = null; }
+    if (proxElAtual) { proxElAtual.hidden = true; proxElAtual.replaceChildren(); }
+  }
+
+  function rotuloNivelHls(nivel, indice) {
+    const alt = Number(nivel && nivel.height) || 0;
+    if (alt > 0) return alt + "p";
+    const bits = Number(nivel && nivel.bitrate) || 0;
+    return bits > 0 ? Math.round(bits / 1000) + " kbps" : "Nível " + (indice + 1);
+  }
 
   function destruirPlayer() {
+    limparTimerProximo();
     if (hls) {
       try { hls.destroy(); } catch (_) { /* ignora */ }
       hls = null;
@@ -707,10 +855,15 @@
     });
   }
 
-  async function abrirAnime(id) {
+  async function abrirAnime(id, opcoes = {}) {
     const seq = ++animeSeq;
+    if (salvarProgressoAgora) { salvarProgressoAgora(); salvarProgressoAgora = null; }
     mostrarView("anime");
     destruirPlayer();
+    acaoPendenteAnime = null;
+    if (opcoes && Number.isInteger(opcoes.ep) && opcoes.ep >= 1) {
+      acaoPendenteAnime = { id: id, ep: opcoes.ep, inicio: Number(opcoes.inicio) || 0 };
+    }
     animeAtual = null;
     epAtual = null;
     streamsAtuais = [];
@@ -772,7 +925,13 @@
       mostrarToast(agora ? "Adicionado aos favoritos" : "Removido dos favoritos");
     });
 
-    const btnAssistir = h("button", { class: "btn btn-primario", type: "button" }, "▶ Assistir agora");
+    const progInicial = acharProgresso(a.id);
+    const epInicial = progInicial && Number.isInteger(progInicial.ep) && progInicial.ep >= 1 ? progInicial.ep : 1;
+    const tempoInicial = progInicial && progInicial.ep === epInicial && Number(progInicial.tempo) > 0 ? Number(progInicial.tempo) : 0;
+    const rotuloAssistir = tempoInicial > 0
+      ? "▶ Continuar Ep " + epInicial + " (" + formatarTempo(tempoInicial) + ")"
+      : (progInicial && epInicial > 1 ? "▶ Assistir Ep " + epInicial : "▶ Assistir agora");
+    const btnAssistir = h("button", { class: "btn btn-primario", type: "button" }, rotuloAssistir);
 
     const cabecalho = h("div", { class: "anime" },
       capa,
@@ -796,17 +955,45 @@
     const video = h("video", { id: "player", controls: true, playsinline: true, preload: "metadata" });
     const avisoEl = h("div", { class: "player-aviso" });
     const selectFonte = h("select", { "aria-label": "Escolher áudio do vídeo", hidden: true });
+    const selectQualidade = h("select", { "aria-label": "Escolher qualidade do vídeo", hidden: true });
+    const proxEl = h("div", { class: "player-proxima", hidden: true });
+    proxElAtual = proxEl;
     const playerTitulo = h("h2", { class: "player-titulo" }, "Player");
+    const rotuloQualidade = h("label", { class: "player-fonte", hidden: true }, "Qualidade:", selectQualidade);
+
+    let nivelAtual = -1;
+    let tentativasRede = 0;
+    let inicioPendente = 0;
+
     selectFonte.addEventListener("change", () => {
       const i = Number(selectFonte.value);
-      if (Number.isInteger(i) && i >= 0) tocarStream(i, false);
+      if (!Number.isInteger(i) || i < 0 || !streamsAtuais[i]) return;
+      const audio = tipoAudioStream(streamsAtuais[i]);
+      if (audio !== audioPreferido) {
+        audioPreferido = audio;
+        gravarConfig(CHAVES.audio, audioPreferido);
+      }
+      inicioPendente = video.currentTime > 1 ? video.currentTime : 0;
+      tocarStream(i, false);
+    });
+    selectQualidade.addEventListener("change", () => {
+      nivelAtual = Number(selectQualidade.value);
+      if (!Number.isFinite(nivelAtual)) nivelAtual = -1;
+      if (hls && typeof hls.currentLevel === "number") {
+        hls.currentLevel = nivelAtual;
+        const nome = selectQualidade.options[selectQualidade.selectedIndex] ? selectQualidade.options[selectQualidade.selectedIndex].textContent : "Automático";
+        mostrarToast("Qualidade: " + nome);
+      }
     });
     const areaPlayer = h("section", { class: "player-area", "aria-label": "Player de vídeo" },
       h("div", { class: "player-topo" },
         playerTitulo,
-        h("label", { class: "player-fonte" }, "Áudio:", selectFonte)
+        h("div", { class: "player-controles" },
+          h("label", { class: "player-fonte" }, "Áudio:", selectFonte),
+          rotuloQualidade
+        )
       ),
-      h("div", { class: "player-video" }, video, avisoEl)
+      h("div", { class: "player-video" }, video, avisoEl, proxEl)
     );
 
     function mostrarAviso(titulo, texto = "") {
@@ -814,10 +1001,46 @@
       avisoEl.hidden = false;
     }
 
+    function limparQualidade() {
+      selectQualidade.hidden = true;
+      selectQualidade.replaceChildren();
+      rotuloQualidade.hidden = true;
+      nivelAtual = -1;
+    }
+
+    function montarQualidades(levels) {
+      const lista = Array.isArray(levels) ? levels : [];
+      const opcoes = [h("option", { value: "-1" }, "Automático")];
+      const alturasVistas = new Set();
+      lista.forEach((lv, idx) => {
+        const alt = Number(lv && lv.height) || 0;
+        if (alt > 0 && alturasVistas.has(alt)) return;
+        if (alt > 0) alturasVistas.add(alt);
+        opcoes.push(h("option", { value: String(idx) }, rotuloNivelHls(lv, idx)));
+      });
+      selectQualidade.replaceChildren(...opcoes);
+      selectQualidade.value = String(nivelAtual);
+      const mostrar = opcoes.length > 1;
+      selectQualidade.hidden = !mostrar;
+      rotuloQualidade.hidden = !mostrar;
+    }
+
+    function aplicarInicioPendente() {
+      if (!(inicioPendente > 0)) return;
+      const alvo = inicioPendente;
+      inicioPendente = 0;
+      try {
+        if (Number.isFinite(video.duration) && alvo >= video.duration - 3) return;
+        video.currentTime = alvo;
+        if (alvo > 10) mostrarToast("Continuando de " + formatarTempo(alvo));
+      } catch (_) { /* ignora */ }
+    }
+
     function tentarProxima(motivo) {
       if (!streamsAtuais.length) { mostrarAviso("Nenhuma fonte disponível"); return; }
       if (streamIdx + 1 < streamsAtuais.length) {
         mostrarToast((motivo || "Essa fonte falhou.") + " Tentando outra fonte...", "erro");
+        if (video.currentTime > 1) inicioPendente = video.currentTime;
         tocarStream(streamIdx + 1, true);
       } else {
         destruirPlayer();
@@ -825,37 +1048,87 @@
       }
     }
 
+    function mostrarProxima(prox) {
+      limparTimerProximo();
+      let restante = 5;
+      const texto = h("strong", {}, "Próximo episódio em " + restante + "s");
+      const btnAgora = h("button", { class: "btn btn-primario btn-pequeno", type: "button" }, "Assistir agora");
+      const btnCancelar = h("button", { class: "btn btn-ghost btn-pequeno", type: "button" }, "Cancelar");
+      btnAgora.addEventListener("click", () => { limparTimerProximo(); escolherEpisodio(prox, { auto: true }); });
+      btnCancelar.addEventListener("click", limparTimerProximo);
+      proxEl.replaceChildren(
+        texto,
+        h("span", {}, "Episódio " + prox + " começa automaticamente."),
+        h("div", { class: "player-proxima-acoes" }, btnAgora, btnCancelar)
+      );
+      proxEl.hidden = false;
+      timerProximo = setInterval(() => {
+        restante -= 1;
+        if (restante <= 0) {
+          limparTimerProximo();
+          escolherEpisodio(prox, { auto: true });
+          return;
+        }
+        texto.textContent = "Próximo episódio em " + restante + "s";
+      }, 1000);
+    }
+
     function tocarStream(indice, automatico) {
       if (!streamsAtuais.length) { mostrarAviso("Nenhuma fonte disponível"); return; }
       if (indice < 0 || indice >= streamsAtuais.length) indice = 0;
       streamIdx = indice;
       selectFonte.value = String(indice);
+      tentativasRede = 0;
+      limparTimerProximo();
       destruirPlayer();
+      limparQualidade();
       const stream = streamsAtuais[indice];
       const url = urlSegura(stream.url);
       if (!url) { tentarProxima("Endereço de vídeo inválido."); return; }
       avisoEl.hidden = true;
       const Hls = window.Hls;
-      // Streams marcados como is_m3u8=false (ex.: MP4 do AnimeHeaven) tocam direto no <video>.
       const ehHls = stream.is_m3u8 === true || (stream.is_m3u8 !== false && /\.m3u8/i.test(url));
+      video.addEventListener("loadedmetadata", aplicarInicioPendente, { once: true });
       if (!ehHls) {
         video.src = url;
         video.addEventListener("error", () => tentarProxima("O áudio “" + rotuloAtual(indice) + "” falhou."), { once: true });
         const p = video.play();
         if (p && typeof p.catch === "function") p.catch(() => { /* autoplay bloqueado */ });
       } else if (Hls && typeof Hls.isSupported === "function" && Hls.isSupported()) {
-        const player = new Hls({ maxBufferLength: 30 });
-        hls = player;
-        player.on(Hls.Events.ERROR, (_ev, data) => {
-          if (data && data.fatal && hls === player) {
-            tentarProxima("O áudio “" + rotuloAtual(indice) + "” falhou.");
-          }
+        const player = new Hls({
+          maxBufferLength: 60,
+          maxMaxBufferLength: 180,
+          backBufferLength: 90,
+          enableWorker: true,
         });
+        hls = player;
         player.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (hls === player) {
-            const p = video.play();
-            if (p && typeof p.catch === "function") p.catch(() => { /* autoplay bloqueado */ });
+          if (hls !== player) return;
+          montarQualidades(player.levels);
+          const p = video.play();
+          if (p && typeof p.catch === "function") p.catch(() => { /* autoplay bloqueado */ });
+        });
+        player.on(Hls.Events.FRAG_LOADED, () => {
+          if (hls !== player) return;
+          tentativasRede = 0;
+          if (!avisoEl.hidden) avisoEl.hidden = true;
+        });
+        player.on(Hls.Events.ERROR, (_ev, data) => {
+          if (!data || !data.fatal || hls !== player) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && tentativasRede < 3) {
+            tentativasRede += 1;
+            mostrarAviso("Reconectando...", "A rede oscilou. Tentando continuar de onde parou.");
+            setTimeout(() => {
+              if (hls === player) player.startLoad();
+            }, 1200 * tentativasRede);
+            return;
           }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && tentativasRede < 2) {
+            tentativasRede += 1;
+            player.recoverMediaError();
+            return;
+          }
+          tentarProxima("O áudio “" + rotuloAtual(indice) + "” falhou.");
         });
         player.loadSource(url);
         player.attachMedia(video);
@@ -870,9 +1143,11 @@
       if (automatico) video.scrollIntoView({ behavior: "smooth", block: "center" });
     }
 
-    async function carregarEpisodio(n) {
+    async function carregarEpisodio(n, opcoes = {}) {
       if (!animeAtual) return;
       if (!Number.isInteger(n) || n < 1) { mostrarToast("Número de episódio inválido.", "erro"); return; }
+      salvarProgressoAgora();
+      limparTimerProximo();
       epAtual = n;
       const inputEp = $(".episodios-busca input", conteudo);
       if (inputEp) inputEp.value = String(n);
@@ -883,6 +1158,7 @@
       streamIdx = -1;
       selectFonte.hidden = true;
       selectFonte.replaceChildren();
+      limparQualidade();
       destruirPlayer();
       mostrarAviso("Buscando fontes...", "Isso pode levar alguns segundos.");
       const seq = animeSeq;
@@ -901,7 +1177,13 @@
         streamsRotulos = rotulosAudio(streamsAtuais);
         selectFonte.replaceChildren(...streamsAtuais.map((s, i) => h("option", { value: String(i) }, streamsRotulos[i])));
         selectFonte.hidden = streamsAtuais.length < 2;
-        tocarStream(0, false);
+        video.dataset.ep = String(n);
+        const salvo = acharProgresso(animeAtual.id);
+        const inicioInformado = Number(opcoes.inicio);
+        inicioPendente = Number.isFinite(inicioInformado) && inicioInformado > 0
+          ? inicioInformado
+          : (salvo && salvo.ep === n ? Math.max(0, Number(salvo.tempo) || 0) : 0);
+        tocarStream(indiceAudioPreferido(streamsAtuais), Boolean(opcoes.auto));
       } catch (_) {
         if (seq === animeSeq && epAtual === n) {
           mostrarAviso("Não foi possível buscar as fontes", "Verifique sua conexão e tente novamente.");
@@ -909,12 +1191,12 @@
       }
     }
 
-    function escolherEpisodio(n) {
-      carregarEpisodio(n);
+    function escolherEpisodio(n, opcoes = {}) {
+      carregarEpisodio(n, opcoes);
       areaPlayer.scrollIntoView({ behavior: "smooth", block: "start" });
     }
 
-    btnAssistir.addEventListener("click", () => escolherEpisodio(1));
+    btnAssistir.addEventListener("click", () => escolherEpisodio(epInicial, { inicio: tempoInicial }));
 
     // ---- Lista de episódios ----
     const total = Number.isFinite(Number(a.episodes)) && Number(a.episodes) > 0 ? Number(a.episodes) : null;
@@ -941,7 +1223,7 @@
     if (total && total <= 60) {
       gradeEp = h("div", { class: "episodios-grade" },
         Array.from({ length: total }, (_, i) => i + 1).map((n) =>
-          h("button", { class: "ep-btn", type: "button", "data-ep": String(n), "aria-label": "Episódio " + n }, String(n))
+          h("button", { class: "ep-btn" + (ehVisto(a.id, n) ? " visto" : ""), type: "button", "data-ep": String(n), "aria-label": "Episódio " + n + (ehVisto(a.id, n) ? " (visto)" : "") }, String(n))
         )
       );
       gradeEp.addEventListener("click", (ev) => {
@@ -969,7 +1251,60 @@
       secaoComentarios
     );
 
+    function atualizarGradeVistos() {
+      if (!gradeEp || !animeAtual) return;
+      $$(".ep-btn", gradeEp).forEach((b) => {
+        const n = Number(b.dataset.ep);
+        const visto = ehVisto(animeAtual.id, n);
+        b.classList.toggle("visto", visto);
+        b.setAttribute("aria-label", "Episódio " + n + (visto ? " (visto)" : ""));
+      });
+    }
+
+    // ---- Eventos do vídeo: progresso, próximo episódio e marcação de vistos ----
+    let ultimoSalvamento = 0;
+    function epDoVideo() {
+      const n = parseInt(video.dataset.ep || "", 10);
+      return Number.isInteger(n) && n >= 1 ? n : null;
+    }
+    salvarProgressoAgora = () => {
+      const ep = epDoVideo();
+      if (!animeAtual || !ep) return;
+      const t = Number(video.currentTime) || 0;
+      const d = Number(video.duration) || 0;
+      if (t < 1) return;
+      if (d > 0 && t >= d * LIMIAR_FIM) return; // o fim é tratado no evento "ended"
+      salvarProgresso(animeAtual, ep, t, d);
+    };
+    video.addEventListener("timeupdate", () => {
+      const agora = Date.now();
+      if (agora - ultimoSalvamento < 5000) return;
+      ultimoSalvamento = agora;
+      salvarProgressoAgora();
+    });
+    video.addEventListener("pause", () => salvarProgressoAgora());
+    video.addEventListener("ended", () => {
+      const ep = epDoVideo();
+      if (!animeAtual || !ep) return;
+      marcarVisto(animeAtual.id, ep);
+      atualizarGradeVistos();
+      video.dataset.ep = "";
+      const prox = ep + 1;
+      if (total && prox > total) {
+        removerProgresso(animeAtual.id);
+        mostrarToast("Você terminou este anime.");
+        return;
+      }
+      salvarProgresso(animeAtual, prox, 0, 0);
+      mostrarProxima(prox);
+    });
+
     mostrarAviso("Escolha um episódio", "O vídeo aparece aqui quando você escolher um episódio.");
+    if (acaoPendenteAnime && acaoPendenteAnime.id === a.id) {
+      const acao = acaoPendenteAnime;
+      acaoPendenteAnime = null;
+      escolherEpisodio(acao.ep, { inicio: acao.inicio, auto: true });
+    }
   }
 
   // ===================== Comentários =====================
@@ -1085,10 +1420,20 @@
     rotaAtual = { secao, valor };
 
     if (secao === "anime" && valor) {
-      abrirAnime(valor);
+      const m = valor.match(/^(.*)\/ep\/(\d+)$/);
+      if (m) {
+        const ep = parseInt(m[2], 10);
+        const prog = acharProgresso(m[1]);
+        const inicio = prog && prog.ep === ep ? Number(prog.tempo) || 0 : 0;
+        abrirAnime(m[1], { ep, inicio });
+      } else {
+        abrirAnime(valor);
+      }
     } else {
       // Saiu da página do anime: para o player e ignora respostas atrasadas.
       animeSeq++;
+      if (salvarProgressoAgora) { salvarProgressoAgora(); salvarProgressoAgora = null; }
+      acaoPendenteAnime = null;
       animeAtual = null;
       epAtual = null;
       streamsAtuais = [];
@@ -1122,11 +1467,35 @@
   function configurarEventos() {
     $("#form-busca").addEventListener("submit", (ev) => {
       ev.preventDefault();
+      clearTimeout(buscaTimer);
       const q = $("#campo-busca").value.trim();
       if (!q) { $("#campo-busca").focus(); return; }
       const destino = "#/busca/" + encodeURIComponent(q);
       if (location.hash === destino) carregarBusca(q);
       else location.hash = destino;
+    });
+
+    // Busca conforme digita, com uma pausa curta para não consultar a cada letra.
+    let buscaTimer = null;
+    $("#campo-busca").addEventListener("input", (ev) => {
+      const q = ev.target.value.trim();
+      clearTimeout(buscaTimer);
+      if (q.length < 3) return;
+      buscaTimer = setTimeout(() => {
+        const destino = "#/busca/" + encodeURIComponent(q);
+        if (location.hash === destino) {
+          carregarBusca(q);
+        } else {
+          history.replaceState(null, "", destino);
+          rotaAtual = { secao: "busca", valor: q };
+          mostrarView("busca");
+          carregarBusca(q);
+        }
+      }, 450);
+    });
+
+    window.addEventListener("pagehide", () => {
+      if (salvarProgressoAgora) salvarProgressoAgora();
     });
 
     document.addEventListener("click", (ev) => {
@@ -1176,6 +1545,10 @@
   function iniciar() {
     perfil = limparPerfil(lerConfig(CHAVES.perfil, PERFIL_PADRAO));
     favoritos = limparFavoritos(lerConfig(CHAVES.favoritos, []));
+    progresso = limparProgresso(lerConfig(CHAVES.progresso, []));
+    vistos = limparVistos(lerConfig(CHAVES.vistos, {}));
+    const audioInicial = lerConfig(CHAVES.audio, "");
+    audioPreferido = typeof audioInicial === "string" ? audioInicial : "";
     atualizarContadorFavoritos();
     atualizarPerfilUI();
     configurarEventos();

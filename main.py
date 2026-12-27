@@ -923,75 +923,195 @@ async def health_check():
     }
 
 
+def _sem_acento(texto: str) -> str:
+    """Remove acentos e espaços extras, sem mudar maiúsculas/minúsculas."""
+    nfkd = unicodedata.normalize("NFKD", texto or "")
+    return re.sub(r"\s+", " ", "".join(c for c in nfkd if not unicodedata.combining(c))).strip()
+
+
+ANILIST_SEARCH_MULTI_QUERY = """
+query ($search: String) {
+  Page(perPage: 3) {
+    media(search: $search, type: ANIME, isAdult: false) {
+      title { romaji english native }
+      synonyms
+    }
+  }
+}
+"""
+
+_search_titles_cache: Dict[str, tuple] = {}
+
+
+async def _anilist_search_titles(query: str, max_titles: int = 4) -> List[str]:
+    """Títulos que o AniList associa ao termo (ajuda com erros de digitação)."""
+    key = norm_title(query)
+    if not key:
+        return []
+    hit = _search_titles_cache.get(key)
+    if hit and is_fresh(hit[0], 3600):
+        return hit[1]
+    async def _once(term: str) -> List[str]:
+        res: List[str] = []
+        try:
+            async with aiohttp.ClientSession(
+                headers={"User-Agent": "FunAnim/1.0"},
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as session:
+                async with session.post(
+                    ANILIST_URL,
+                    json={"query": ANILIST_SEARCH_MULTI_QUERY, "variables": {"search": term}},
+                ) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json(content_type=None)
+                        page = ((payload or {}).get("data") or {}).get("Page") or {}
+                        for media in page.get("media") or []:
+                            t = media.get("title") or {}
+                            for v in [t.get("romaji"), t.get("english"), t.get("native"), *(media.get("synonyms") or [])]:
+                                if isinstance(v, str) and norm_title(v):
+                                    res.append(v.strip())
+                    else:
+                        logger.warning("AniList busca: HTTP %s para %r", resp.status, term)
+        except Exception as e:
+            logger.warning("AniList busca falhou para %r: %s", term, e)
+        return res
+
+    titles = await _once(query)
+    from_variant = False
+
+    # Poucos resultados? Tenta variações simples do termo (prefixo e deleção de
+    # um caractere) para tolerar erros de digitação.
+    if not titles and len(query) >= 4:
+        variantes = [query[:-1]]
+        if len(query) >= 5:
+            variantes.append(query[:-2])
+        for v in variantes:
+            if not v or v == query:
+                continue
+            cand = await _once(v)
+            if not cand:
+                continue
+            # Só aceita a variação se o título encontrado for parecido com o termo.
+            # Compara também palavra por palavra, para tolerar erros de digitação.
+            melhor = 0.0
+            qn = norm_title(query)
+            for t in cand:
+                melhor = max(melhor, _title_ratio(query, t))
+                for palavra in norm_title(t).split():
+                    melhor = max(melhor, difflib.SequenceMatcher(None, qn, palavra).ratio())
+            if melhor >= 0.72:
+                titles = cand
+                from_variant = True
+                break
+
+    seen = {key}
+    out: List[str] = []
+    for t in titles:
+        k = norm_title(t)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(t)
+    out = out[:max_titles]
+    _search_titles_cache[key] = (datetime.now(), out)
+    return out
+
+
 @app.get("/search")
 async def search_animes(
     q: str = Query(..., min_length=1, max_length=100, description="Termo de busca"),
     limit: int = Query(10, ge=1, le=50, description="Número máximo de resultados"),
     offset: int = Query(0, ge=0, description="Offset para paginação")
 ):
-    """Busca animes em todos os provedores (Anivault e mounts Consumet)."""
+    """Busca animes em todos os provedores (AnimeFire, Anivault e mounts Consumet).
+
+    Tolera acentos e pequenos erros de digitação: quando o termo digitado traz
+    poucos resultados, tenta de novo sem acento e com os títulos que o AniList
+    associa ao termo (romaji, inglês, japonês e sinônimos).
+    """
     try:
-        # Cada API devolve a sua lista; nada é descartado por título repetido.
-        # O mesmo anime pode aparecer em várias APIs (fontes diferentes, como
-        # dublado em uma e legendado em outra), e isso é proposital.
-        api_lists: List[List[AnimeInfo]] = []
+        limite = limit + offset
         seen_ids: set = set()
-        sources: Dict[str, Any] = {}
-        for p in providers:
-            try:
-                part = await p.search(q, limit=limit + offset)
-            except Exception as e:
-                logger.error(f"Search error ({p.name}): {e}")
-                sources[p.name.lower()] = {"results": 0, "errors": [str(e)]}
-                continue
-            report = getattr(p, "last_search_report", {}) or {}
-            if p is consumet_provider:
-                sources.update(report)
-            else:
-                sources[p.name.lower()] = report.get(p.name.lower(), {})
-            lst: List[AnimeInfo] = []
-            for anime in part:
-                if not anime or not anime.id or anime.id in seen_ids:
-                    continue
-                seen_ids.add(anime.id)
-                anime.last_updated = datetime.now()
-                anime_cache[anime.id] = anime
-                lst.append(anime)
-            api_lists.append(lst)
-
-        # Buscar também no animefire (animes dublados/legendados).
-        af_list: List[AnimeInfo] = []
-        try:
-            af_items = await animefire.search(q, limit=limit + offset)
-            for item in af_items:
-                if not isinstance(item, dict) or not item.get("id"):
-                    continue
-                ai = _af_to_animeinfo(item)
-                if not ai.id or ai.id in seen_ids:
-                    continue
-                seen_ids.add(ai.id)
-                ai.last_updated = datetime.now()
-                anime_cache[ai.id] = ai
-                af_list.append(ai)
-        except Exception as e:
-            logger.error(f"Search error (animefire): {e}")
-
-        # AnimeFire vem primeiro; depois as APIs se alternam (uma de cada vez)
-        # para todas aparecerem no resultado mesmo com limite pequeno.
-        api_lists.insert(0, af_list)
         results: List[AnimeInfo] = []
-        idx = 0
-        while len(results) < limit + offset:
-            added = False
-            for lst in api_lists:
-                if idx < len(lst):
-                    results.append(lst[idx])
-                    added = True
-                    if len(results) >= limit + offset:
-                        break
-            if not added:
-                break
-            idx += 1
+        sources: Dict[str, Any] = {}
+
+        async def buscar(termo: str) -> None:
+            if not termo.strip():
+                return
+            # Cada API devolve a sua lista; nada é descartado por título repetido.
+            # O mesmo anime pode aparecer em várias APIs (fontes diferentes, como
+            # dublado em uma e legendado em outra), e isso é proposital.
+            api_lists: List[List[AnimeInfo]] = []
+            for p in providers:
+                try:
+                    part = await p.search(termo, limit=limite)
+                except Exception as e:
+                    logger.error(f"Search error ({p.name}): {e}")
+                    sources[p.name.lower()] = {"results": 0, "errors": [str(e)]}
+                    continue
+                report = getattr(p, "last_search_report", {}) or {}
+                if p is consumet_provider:
+                    sources.update(report)
+                else:
+                    sources[p.name.lower()] = report.get(p.name.lower(), {})
+                lst: List[AnimeInfo] = []
+                for anime in part:
+                    if not anime or not anime.id or anime.id in seen_ids:
+                        continue
+                    seen_ids.add(anime.id)
+                    anime.last_updated = datetime.now()
+                    anime_cache[anime.id] = anime
+                    lst.append(anime)
+                api_lists.append(lst)
+
+            # Buscar também no animefire (animes dublados/legendados).
+            af_list: List[AnimeInfo] = []
+            try:
+                af_items = await animefire.search(termo, limit=limite)
+                for item in af_items:
+                    if not isinstance(item, dict) or not item.get("id"):
+                        continue
+                    ai = _af_to_animeinfo(item)
+                    if not ai.id or ai.id in seen_ids:
+                        continue
+                    seen_ids.add(ai.id)
+                    ai.last_updated = datetime.now()
+                    anime_cache[ai.id] = ai
+                    af_list.append(ai)
+            except Exception as e:
+                logger.error(f"Search error (animefire): {e}")
+
+            # AnimeFire vem primeiro; depois as APIs se alternam (uma de cada vez)
+            # para todas aparecerem no resultado mesmo com limite pequeno.
+            api_lists.insert(0, af_list)
+            idx = 0
+            while len(results) < limite:
+                added = False
+                for lst in api_lists:
+                    if idx < len(lst):
+                        results.append(lst[idx])
+                        added = True
+                        if len(results) >= limite:
+                            break
+                if not added:
+                    break
+                idx += 1
+
+        await buscar(q)
+
+        # Poucos resultados? Tenta variações: sem acento e títulos do AniList.
+        if len(results) < max(limit, 4):
+            alternativos: List[str] = []
+            sem_acento = _sem_acento(q)
+            if sem_acento and norm_title(sem_acento) != norm_title(q):
+                alternativos.append(sem_acento)
+            for t in await _anilist_search_titles(q):
+                if all(norm_title(t) != norm_title(a) for a in alternativos) and norm_title(t) != norm_title(q):
+                    alternativos.append(t)
+            for alt in alternativos[:3]:
+                if len(results) >= max(limit, 4):
+                    break
+                await buscar(alt)
+
         page = results[offset:offset + limit]
         for anime in page:
             anime.last_updated = datetime.now()
