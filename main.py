@@ -887,6 +887,20 @@ async def search_animes(
                     continue
                 seen |= keys
                 merged[anime.id] = anime
+        # Buscar também no animefire (animes dublados/legendados)
+        try:
+            af_items = await animefire.search(q, limit=limit + offset)
+            for item in af_items:
+                ai = _af_to_animeinfo(item)
+                keys = _title_keys(ai)
+                if keys & seen:
+                    continue
+                seen |= keys
+                ai.last_updated = datetime.now()
+                merged[ai.id] = ai
+        except Exception as e:
+            logger.error(f"Search error (animefire): {e}")
+
         results = list(merged.values())[:limit + offset]
         page = results[offset:offset + limit]
         for anime in page:
@@ -1143,6 +1157,19 @@ async def discover_animes():
         for genre in GENRE_ORDER
         if grouped.get(genre)
     ]
+
+    # Adicionar animes dublados do animefire como seção extra
+    try:
+        af_animes = await _buscar_animefire_popular(limit=12)
+        if af_animes:
+            sections.append({
+                "key": "dublados",
+                "name": "Dublados (AnimeFire)",
+                "animes": [a.to_dict() for a in af_animes],
+            })
+    except Exception as e:
+        logger.error(f"Erro ao buscar animefire popular: {e}")
+
     payload = {
         "season": season,
         "season_year": year,
@@ -1275,6 +1302,87 @@ async def animefire_streams(slug: str, episode: str):
         return {"streams": streams, "source": "animefire"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+
+# ==================== INTEGRAÇÃO ANIMEFIRE PARA DESCUBRIMENTO ====================
+
+def _af_title_to_pt(titles: dict) -> str:
+    """Extrai título preferindo PT-BR, então PT, então BR, então US/EN."""
+    for lang in ["PT-BR", "PT", "BR", "US", "EN", "JP"]:
+        if lang in titles and titles[lang] and titles[lang].strip():
+            return titles[lang].strip()
+    return list(titles.values())[0].strip() if titles else "Unknown"
+
+def _af_status(status: str) -> str:
+    """Converte status do animefire para o formato da API."""
+    s = status.strip().lower()
+    if s in ("completed", "finish"):
+        return "Finished"
+    if s in ("airing", "ongoing"):
+        return "Airing"
+    return "Unknown"
+
+def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
+    """Converte dados do animefire para o formato AnimeInfo."""
+    # Gêneros - animefire já tem como lista
+    genres = af_anime.get("genres", []) or []
+    
+    # Título
+    title = _af_title_to_pt(af_anime.get("titles", {}))
+    
+    # Status
+    status = _af_status(af_anime.get("status", "unknown"))
+    
+    # Sinopse
+    synopsis = af_anime.get("synopsis")
+    
+    # Imagem
+    image_url = af_anime.get("posterSrc")
+    
+    # Número de episódios (aproximado a partir de details)
+    episodes = af_anime.get("episodes", 0)
+    if episodes is None:
+        episodes = 0
+    
+    # Ano
+    published_at = af_anime.get("publishedAt")
+    year = None
+    if published_at:
+        try:
+            year = int(published_at[:4])
+        except:
+            year = None
+    
+    return AnimeInfo(
+        id=af_anime.get("id", ""),
+        title=title,
+        title_japanese=None,
+        title_english=None,
+        synopsis=synopsis,
+        image_url=image_url,
+        type="TV",
+        episodes=episodes if episodes else None,
+        status=status,
+        genres=genres,
+        year=year,
+    )
+
+# Função para buscar populares do animefire e converter
+async def _buscar_animefire_popular(limit: int = 12) -> List[AnimeInfo]:
+    try:
+        items = await animefire.get_popular(page=1)
+        animes = []
+        for item in items[:limit]:
+            ai = _af_to_animeinfo(item)
+            ai.last_updated = datetime.now()
+            anime_cache[ai.id] = ai
+            animes.append(ai)
+        return animes
+    except Exception as e:
+        logger.error(f"Erro ao buscar animefire popular: {e}")
+        return []
+
 
 # ==================== SITE (ARQUIVOS ESTÁTICOS) ====================
 # O mount vem depois das rotas da API, então /search, /discover, /anime... continuam valendo.
