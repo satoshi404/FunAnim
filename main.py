@@ -1,6 +1,19 @@
-# API pessoal de animes (FastAPI + Consumet + Anivault) e site FunAnim.
-# Uso: pip install -r requirements.txt; uvicorn main:app --host 0.0.0.0 --port 8000
+"""
+API pessoal de animes (FastAPI + Consumet + Anivault) e site FunAnim.
 
+Uso:
+    pip install -r requirements.txt
+    uvicorn main:app --host 0.0.0.0 --port 8000
+
+O site fica em http://localhost:8000/ (pasta web/) e usa esta mesma API.
+
+Variáveis de ambiente:
+    CONSUMET_BASES     bases Consumet separadas por vírgula (vazio desliga o Consumet)
+    CONSUMET_MOUNTS    provedores Consumet separados por vírgula (ordem = prioridade)
+    ANIVAULT_URL       endereço da Anivault-API (padrão: http://127.0.0.1:3000)
+    ANIVAULT_SOURCES   fontes da Anivault separadas por vírgula (padrão: megaplay,anikoto)
+    PORT               porta do servidor (padrão: 8000)
+"""
 import asyncio
 import difflib
 import html
@@ -17,18 +30,1152 @@ from typing import Optional, List, Dict, Any
 from urllib.parse import quote
 
 import aiohttp
-from fastapi import FastAPI, HTTPException, Path, Query, Request
+from fastapi import FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import uvicorn
 
-# ==================== CONFIGURACAO E LOGGING ====================
+# ==================== CONFIGURAÇÃO E LOGGING ====================
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
+logger = logging.getLogger('anime_scraper')
+
+ANILIST_URL = "https://graphql.anilist.co"
+
+
+# ==================== HELPERS ====================
+def norm_title(text: Optional[str]) -> str:
+    """Normaliza um título para comparação (sem acento, minúsculo, só letras/números)."""
+    text = unicodedata.normalize("NFKD", text or "")
+    text = text.encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def is_fresh(when: Optional[datetime], max_age_seconds: float) -> bool:
+    """True se 'when' existe e tem menos de 'max_age_seconds' segundos."""
+    if when is None:
+        return False
+    return (datetime.now() - when).total_seconds() < max_age_seconds
+
+
+# ==================== MODELOS DE DADOS ====================
+@dataclass
+class AnimeInfo:
+    id: str
+    title: str
+    title_japanese: Optional[str] = None
+    title_english: Optional[str] = None
+    synopsis: Optional[str] = None
+    image_url: Optional[str] = None
+    type: str = "TV"  # TV, Movie, OVA, ONA, Special, Music
+    episodes: Optional[int] = None
+    status: str = "Unknown"  # Finished, Airing, Not yet aired
+    genres: List[str] = field(default_factory=list)
+    rating: Optional[float] = None
+    year: Optional[int] = None
+    season: Optional[str] = None
+    studios: List[str] = field(default_factory=list)
+    sources: List[str] = field(default_factory=list)
+    trailer_url: Optional[str] = None
+    popularity_rank: Optional[int] = None
+    score: Optional[float] = None
+    scored_by: Optional[int] = None
+    favorites: Optional[int] = None
+    members: Optional[int] = None
+    external_ids: Dict[str, Any] = field(default_factory=dict)
+    last_updated: Optional[datetime] = None
+    source_metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        if self.last_updated:
+            data['last_updated'] = self.last_updated.isoformat()
+        return data
+
+
+@dataclass
+class StreamSource:
+    site_name: str
+    url: str
+    available: bool = True
+    is_m3u8: bool = False
+    quality: List[str] = field(default_factory=list)
+    servers: List[str] = field(default_factory=list)
+    last_checked: Optional[datetime] = None
+    response_time_ms: Optional[float] = None
+    error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        if self.last_checked:
+            data['last_checked'] = self.last_checked.isoformat()
+        return data
+
+
+@dataclass
+class AnimeEpisodeStreaming:
+    anime_id: str
+    episode_number: int
+    streams: List[StreamSource] = field(default_factory=list)
+    fallback_streams: List[StreamSource] = field(default_factory=list)
+    primary_stream: Optional[StreamSource] = None
+    all_sources_available: bool = True
+    last_scraped: Optional[datetime] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'anime_id': self.anime_id,
+            'episode_number': self.episode_number,
+            'streams': [s.to_dict() for s in self.streams],
+            'fallback_streams': [s.to_dict() for s in self.fallback_streams],
+            'primary_stream': self.primary_stream.to_dict() if self.primary_stream else None,
+            'all_sources_available': self.all_sources_available,
+            'last_scraped': self.last_scraped.isoformat() if self.last_scraped else None
+        }
+
+
+# ==================== INTERFACE BASE PARA PROVEDORES ====================
+class BaseProvider:
+    """Classe base para provedores de dados/streams."""
+
+    kind = "generic"
+    priority = 0
+    needs_probe = True
+    BASE_COOLDOWN = 300
+
+    def __init__(self, name: str, base_url: str, delay_range: tuple = (0.5, 1.0)):
+        self.name = name
+        self.base_url = base_url.rstrip('/')
+        self.delay_range = delay_range
+        self.session: Optional[aiohttp.ClientSession] = None
+        self.is_healthy = True
+        self.last_error: Optional[str] = None
+        self.last_status: Optional[int] = None
+        self._transport_error = False
+        self.consecutive_failures = 0
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': 'application/json,text/html;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7',
+        }
+
+    async def initialize(self):
+        """Cria a sessão HTTP."""
+        if self.session is None or self.session.closed:
+            self.session = aiohttp.ClientSession(
+                headers=self.headers,
+                timeout=aiohttp.ClientTimeout(total=20)
+            )
+
+    async def close(self):
+        """Fecha a sessão HTTP."""
+        if self.session and not self.session.closed:
+            await self.session.close()
+
+    async def _json(self, url: str, **kw) -> Optional[Any]:
+        """GET que devolve JSON, ou None em qualquer falha."""
+        await self.initialize()
+        if self.delay_range:
+            await asyncio.sleep(0.1)
+        self.last_status = None
+        self._transport_error = False
+        try:
+            async with self.session.get(url, **kw) as resp:
+                self.last_status = resp.status
+                if resp.status != 200:
+                    self.last_error = f"HTTP {resp.status}: {url}"
+                    return None
+                try:
+                    data = await resp.json(content_type=None)
+                except Exception as e:
+                    self._transport_error = True
+                    self.last_error = f"JSON inválido em {url}: {e}"
+                    return None
+                self.consecutive_failures = 0
+                return data
+        except Exception as e:
+            self._transport_error = True
+            self.consecutive_failures += 1
+            self.last_error = str(e)
+            return None
+
+    async def probe(self) -> bool:
+        """Verifica se o provedor responde."""
+        return True
+
+
+# ==================== PROVEDOR CONSUMET ====================
+DEFAULT_CONSUMET = [
+    "http://127.0.0.1:3000",              # self-host: primeiro e mais confiável
+    "https://api.consumet.org",
+    "https://consumet-api.vercel.app",
+]
+DEFAULT_MOUNTS = ("animekai", "zoro", "gogoanime", "animepahe")
+
+# Consulta usada só como fallback: descobre títulos alternativos (romaji, japonês, sinônimos)
+# quando o Consumet não acha nada pelo termo digitado.
+ANILIST_SEARCH_QUERY = """
+query ($search: String) {
+  Page(perPage: 1) {
+    media(search: $search, type: ANIME) {
+      title { romaji english native }
+      synonyms
+    }
+  }
+}
+"""
+
+
+class ConsumetProvider(BaseProvider):
+    kind = "stream"
+    priority = 10
+    needs_probe = False
+    BASE_COOLDOWN = 60
+
+    def __init__(self, bases: List[str]):
+        bases = [b.rstrip("/") for b in bases if b.strip()]
+        super().__init__("Consumet", bases[0] if bases else ANILIST_URL, delay_range=(0.2, 0.6))
+        self.bases = bases
+        self.mounts = [
+            m.strip() for m in os.getenv("CONSUMET_MOUNTS", ",".join(DEFAULT_MOUNTS)).split(",") if m.strip()
+        ]
+        self._dead_until: Dict[str, float] = {}
+        self._resolved: Dict[str, tuple] = {}
+        self._anilist_cache: Dict[str, tuple] = {}
+        self.last_search_report: Dict[str, Any] = {}
+        self.last_fetch_errors: List[str] = []
+
+    async def probe(self) -> bool:
+        if not self.bases or not self.mounts:
+            self.is_healthy = False
+            return False
+        ok = bool(await self._fetch(f"/anime/{self.mounts[0]}/naruto"))
+        self.is_healthy = ok
+        return ok
+
+    def _live_bases(self) -> List[str]:
+        now = time.time()
+        return [b for b in self.bases if self._dead_until.get(b, 0) < now]
+
+    async def _fetch(self, path: str, **kw) -> Optional[Any]:
+        errors: List[str] = []
+        for base in self._live_bases():
+            data = await self._json(base + path, **kw)
+            if data is not None:
+                self._dead_until.pop(base, None)
+                self.last_fetch_errors = []
+                return data
+            # A mensagem sempre começa pela base, para o relatório mostrar qual falhou.
+            errors.append(f"{base}: {self.last_error or 'sem resposta'}")
+            # 4xx (ex.: título não encontrado) não derruba a base; erro de rede, 5xx e
+            # 451 (bloqueio do provedor) derrubam.
+            status = self.last_status or 0
+            if self._transport_error or status >= 500 or status == 451:
+                self._dead_until[base] = time.time() + self.BASE_COOLDOWN
+                logger.warning("Consumet: base %s em cooldown (%s)", base, path)
+        if not errors and not self._live_bases():
+            errors.append("todas as bases Consumet em cooldown: " + ", ".join(self.bases))
+        self.last_fetch_errors = errors
+        return None
+
+    def _candidates(self, anime: AnimeInfo) -> List[str]:
+        cands: List[str] = []
+        mal = (anime.external_ids or {}).get("mal")
+        if mal:
+            cands.append(str(mal))                 # mais preciso: id externo
+        for t in (anime.title_english, anime.title, anime.title_japanese):
+            if t:
+                cands.append(t)
+        return cands
+
+    @staticmethod
+    def _ratio(a: str, b: str) -> float:
+        return difflib.SequenceMatcher(None, norm_title(a), norm_title(b)).ratio()
+
+    async def _resolve(self, anime: AnimeInfo) -> Optional[tuple]:
+        hit = self._resolved.get(anime.id)
+        if hit and is_fresh(hit[0], 3600):
+            return hit[1]
+        refs = [t for t in (anime.title_english, anime.title) if t]
+        if not refs:
+            return None
+        for mount in self.mounts:
+            for cand in self._candidates(anime):
+                data = await self._fetch(f"/anime/{mount}/{quote(cand)}")
+                if not isinstance(data, dict):
+                    continue
+                if data.get("episodes"):
+                    self._resolved[anime.id] = (datetime.now(), (mount, data))
+                    self.is_healthy = True
+                    return (mount, data)
+                results = data.get("results") or data.get("data") or []
+                best, best_ratio = None, 0.0
+                for r in results:
+                    if not isinstance(r, dict):
+                        continue
+                    ratio = max(self._ratio(refs[0], r.get("title", "")), *(
+                        self._ratio(x, r.get("title", "")) for x in refs[1:] or refs[:1]
+                    ))
+                    if ratio > best_ratio:
+                        best, best_ratio = r, ratio
+                if best and best_ratio >= 0.55:
+                    info = await self._fetch(f"/anime/{mount}/{quote(str(best.get('id', '')), safe='')}")
+                    if isinstance(info, dict) and info.get("episodes"):
+                        self._resolved[anime.id] = (datetime.now(), (mount, info))
+                        self.is_healthy = True
+                        return (mount, info)
+        return None
+
+    @staticmethod
+    def _pick_episode(episodes: List[Dict[str, Any]], number: int) -> Optional[Dict[str, Any]]:
+        for ep in episodes:
+            try:
+                if float(ep.get("number")) == float(number):
+                    return ep
+            except (TypeError, ValueError):
+                if str(ep.get("number")) == str(number):
+                    return ep
+        return episodes[number - 1] if 0 < number <= len(episodes) else None
+
+    # ---------- Normalização de dados do Consumet ----------
+    @staticmethod
+    def _text(value: Any) -> Optional[str]:
+        """Aceita string ou dict de títulos ({romaji, english, ...}) e devolve texto."""
+        if isinstance(value, str):
+            return value.strip() or None
+        if isinstance(value, dict):
+            for key in ("english", "romaji", "userPreferred", "en", "jp", "native"):
+                v = value.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            for v in value.values():
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+        return None
+
+    @staticmethod
+    def _image(item: Dict[str, Any]) -> Optional[str]:
+        img = item.get("image") or item.get("cover") or item.get("poster") or item.get("thumbnail")
+        if isinstance(img, dict):
+            img = img.get("large") or img.get("medium") or img.get("default") or img.get("url")
+        return img if isinstance(img, str) and img.strip() else None
+
+    @staticmethod
+    def _items(data: Any) -> List[Dict[str, Any]]:
+        """Extrai a lista de resultados de uma resposta de busca do Consumet."""
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+        if isinstance(data, dict):
+            for key in ("results", "data", "animes", "search"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return [x for x in val if isinstance(x, dict)]
+            if data.get("id") and (data.get("title") or data.get("episodes")):
+                return [data]
+        return []
+
+    def _to_anime(self, mount: str, item: Dict[str, Any]) -> Optional[AnimeInfo]:
+        cid = item.get("id")
+        title = self._text(item.get("title"))
+        if cid is None or not title:
+            return None
+
+        genres: List[str] = []
+        for g in item.get("genres") or []:
+            if isinstance(g, dict):
+                g = g.get("name") or g.get("title")
+            if g:
+                genres.append(str(g))
+
+        eps = item.get("episodes")
+        if eps is None:
+            eps = item.get("totalEpisodes")
+        if isinstance(eps, list):
+            episodes = len(eps)
+        else:
+            try:
+                episodes = int(eps) if eps is not None and str(eps).strip() != "" else None
+            except (TypeError, ValueError):
+                episodes = None
+
+        year = item.get("year") or item.get("releaseDate")
+        if isinstance(year, str):
+            m = re.search(r"\d{4}", year)
+            year = int(m.group(0)) if m else None
+        elif isinstance(year, bool) or not isinstance(year, int):
+            year = None
+
+        rating = item.get("rating")
+        if isinstance(rating, dict):
+            rating = rating.get("value") or rating.get("score")
+        try:
+            rating = float(rating) if rating is not None and str(rating).strip() not in ("", "--", "N/A") else None
+        except (TypeError, ValueError):
+            rating = None
+
+        synopsis = item.get("description") or item.get("synopsis")
+        if isinstance(synopsis, str):
+            synopsis = re.sub(r"<[^>]+>", " ", synopsis).strip() or None
+        else:
+            synopsis = None
+
+        external_ids: Dict[str, Any] = {}
+        mal = item.get("malId") or item.get("mal_id") or item.get("mal")
+        if mal:
+            external_ids["mal"] = str(mal)
+        al = item.get("anilistId") or item.get("alId")
+        if al:
+            external_ids["anilist"] = str(al)
+
+        raw_title = item.get("title")
+        title_english = self._text(item.get("titleEnglish"))
+        if not title_english and isinstance(raw_title, dict):
+            title_english = self._text(raw_title.get("english"))
+
+        return AnimeInfo(
+            id=f"{mount}:{cid}",
+            title=title,
+            title_english=title_english,
+            title_japanese=self._text(item.get("titleJapanese")) or (
+                self._text(raw_title.get("native") or raw_title.get("jp")) if isinstance(raw_title, dict) else None
+            ),
+            synopsis=synopsis,
+            image_url=self._image(item),
+            type=self._text(item.get("type")) or "TV",
+            episodes=episodes,
+            status=self._text(item.get("status")) or "Unknown",
+            genres=genres,
+            rating=rating,
+            year=year,
+            external_ids=external_ids,
+            source_metadata={
+                "site": f"{self.name}:{mount}",
+                "mount": mount,
+                "consumet_id": str(cid),
+                "url": item.get("url"),
+            },
+        )
+
+    async def _anilist_titles(self, query: str) -> List[str]:
+        """Títulos alternativos do anime (AniList), para tentar a busca de novo no Consumet."""
+        hit = self._anilist_cache.get(query)
+        if hit and is_fresh(hit[0], 3600):
+            return hit[1]
+        await self.initialize()
+        titles: List[str] = []
+        try:
+            async with self.session.post(
+                ANILIST_URL,
+                json={"query": ANILIST_SEARCH_QUERY, "variables": {"search": query}},
+            ) as resp:
+                if resp.status == 200:
+                    payload = await resp.json(content_type=None)
+                    page = ((payload or {}).get("data") or {}).get("Page") or {}
+                    for media in page.get("media") or []:
+                        t = media.get("title") or {}
+                        for v in [t.get("english"), t.get("romaji"), t.get("native"), *(media.get("synonyms") or [])]:
+                            if isinstance(v, str) and v.strip():
+                                titles.append(v.strip())
+                else:
+                    logger.warning("AniList: HTTP %s para %r", resp.status, query)
+        except Exception as e:
+            logger.warning("AniList falhou para %r: %s", query, e)
+        seen = {norm_title(query)}
+        unique: List[str] = []
+        for t in titles:
+            key = norm_title(t)
+            if key and key not in seen:
+                seen.add(key)
+                unique.append(t)
+        unique = unique[:5]
+        self._anilist_cache[query] = (datetime.now(), unique)
+        return unique
+
+    # ---------- Busca e detalhes (usados pela API) ----------
+    async def search(self, query: str, limit: int = 20) -> List[AnimeInfo]:
+        """Busca em todos os mounts, sem duplicar pelo título normalizado.
+
+        Se nada for achado, tenta de novo com títulos alternativos vindos do AniList.
+        O relatório de cada mount fica em last_search_report.
+        """
+        found: Dict[str, AnimeInfo] = {}
+        report: Dict[str, Any] = {}
+        self.last_search_report = report
+
+        async def scan(term: str) -> None:
+            for mount in self.mounts:
+                if len(found) >= limit:
+                    return
+                data = await self._fetch(f"/anime/{mount}/{quote(term)}")
+                entry = report.setdefault(mount, {"results": 0, "errors": []})
+                for item in self._items(data):
+                    anime = self._to_anime(mount, item)
+                    if anime and norm_title(anime.title) not in found:
+                        found[norm_title(anime.title)] = anime
+                        entry["results"] += 1
+                if data is None:
+                    # Guarda uma mensagem por base, sem repetir a cada termo alternativo.
+                    visiveis = {e.split(": ", 1)[0] for e in entry["errors"]}
+                    for err in self.last_fetch_errors or [self.last_error or "falha ao consultar"]:
+                        if err.split(": ", 1)[0] not in visiveis:
+                            visiveis.add(err.split(": ", 1)[0])
+                            entry["errors"].append(err)
+
+        await scan(query)
+        if not found:
+            for alt in await self._anilist_titles(query):
+                if found:
+                    break
+                await scan(alt)
+        return list(found.values())[:limit]
+
+    async def get_anime(self, anime_key: str) -> Optional[AnimeInfo]:
+        """Detalhes de um anime com id no formato 'mount:consumet_id'."""
+        mount, sep, cid = anime_key.partition(":")
+        if not sep or not cid or mount not in self.mounts:
+            return None
+        data = await self._fetch(f"/anime/{mount}/{quote(cid, safe='')}")
+        if not isinstance(data, dict):
+            return None
+        return self._to_anime(mount, data)
+
+    async def get_episode_streams(self, anime: AnimeInfo, number: int) -> List[StreamSource]:
+        resolved = await self._resolve(anime)
+        if not resolved:
+            return []
+        mount, info = resolved
+        episode = self._pick_episode(info.get("episodes") or [], number)
+        if not episode or episode.get("id") is None:
+            return []
+        data = await self._fetch(f"/anime/{mount}/watch/{quote(str(episode['id']), safe='')}")
+        if not isinstance(data, dict):
+            return []
+        headers = {k.lower(): v for k, v in (data.get("headers") or {}).items()}
+        referer = headers.get("referer") or "default"
+        out: List[StreamSource] = []
+        for s in (data.get("sources") or []) + (data.get("sourcesBackup") or []):
+            url = s.get("url") if isinstance(s, dict) else None
+            if not url:
+                continue
+            out.append(
+                StreamSource(
+                    site_name=f"{self.name}:{mount}",
+                    url=url,
+                    is_m3u8=".m3u8" in url,
+                    quality=[str(s.get("quality") or "auto")],
+                    servers=[referer],
+                    last_checked=datetime.now(),
+                )
+            )
+        return out
+
+
+# ==================== PROVEDOR ANIVAULT ====================
+# A Anivault-API é outra API (Express), com rotas diferentes do Consumet:
+#   /api/search?q=            -> busca (AniList), devolve id AniList
+#   /api/info?anilistId=      -> malId e siteIds
+#   /api/mal/anime/{malId}    -> detalhes (título, sinopse, capa, episódios...)
+#   /api/watch/{fonte}/{anilistId}/{ep}/{sub|dub} -> m3u8 + proxy HLS
+DEFAULT_ANIVAULT = "http://127.0.0.1:3000"
+DEFAULT_ANIVAULT_SOURCES = ("megaplay", "anikoto")
+
+
+class AnivaultProvider(BaseProvider):
+    kind = "stream"
+    priority = 20
+    needs_probe = False
+
+    def __init__(self, base_url: str, sources: List[str]):
+        super().__init__("Anivault", base_url, delay_range=(0.2, 0.6))
+        self.sources = sources
+        self.last_search_report: Dict[str, Any] = {}
+
+    async def initialize(self):
+        """Sessão própria com timeout maior: o scrape do MAL pode passar de 20s."""
+        if self.session is None or self.session.closed:
+            self.session = aiohttp.ClientSession(
+                headers=self.headers,
+                timeout=aiohttp.ClientTimeout(total=45)
+            )
+
+    async def probe(self) -> bool:
+        data = await self._json(f"{self.base_url}/api/health")
+        ok = isinstance(data, dict) and data.get("status") == "ok"
+        self.is_healthy = ok
+        return ok
+
+    async def search(self, query: str, limit: int = 20) -> List[AnimeInfo]:
+        data = await self._json(f"{self.base_url}/api/search", params={"q": query})
+        errors: List[str] = []
+        out: List[AnimeInfo] = []
+        if data is None:
+            errors.append(self.last_error or "falha ao consultar")
+        else:
+            for item in (data.get("results") or []) if isinstance(data, dict) else []:
+                if not isinstance(item, dict):
+                    continue
+                alid = item.get("id")
+                title = item.get("title")
+                if not alid or not title:
+                    continue
+                external_ids: Dict[str, Any] = {"anilist": str(alid)}
+                if item.get("malId"):
+                    external_ids["mal"] = str(item["malId"])
+                out.append(AnimeInfo(
+                    id=f"anivault:{alid}",
+                    title=str(title),
+                    image_url=item.get("coverImage") or None,
+                    type=str(item.get("format") or "TV"),
+                    episodes=item.get("episodes"),
+                    status=str(item.get("status") or "Unknown"),
+                    external_ids=external_ids,
+                    source_metadata={
+                        "site": "Anivault",
+                        "mount": "anivault",
+                        "anilist_id": str(alid),
+                    },
+                ))
+        self.last_search_report = {"anivault": {"results": len(out), "errors": errors}}
+        return out[:limit]
+
+    async def get_anime(self, anime_key: str) -> Optional[AnimeInfo]:
+        if not anime_key.startswith("anivault:"):
+            return None
+        alid = anime_key.split(":", 1)[1].strip()
+        if not alid.isdigit():
+            return None
+        info = await self._json(f"{self.base_url}/api/info", params={"anilistId": alid})
+        if not isinstance(info, dict) or info.get("error"):
+            return None
+        mal_id = info.get("malId")
+        mal: Dict[str, Any] = {}
+        if mal_id:
+            got = await self._json(f"{self.base_url}/api/mal/anime/{mal_id}")
+            if isinstance(got, dict):
+                mal = got
+            else:
+                logger.warning("Anivault: sem detalhes do MAL para %s (%s)", alid, self.last_error)
+        aired = mal.get("aired") or ""
+        year = None
+        m = re.search(r"\d{4}", str(aired)) or re.search(r"\d{4}", str(mal.get("premiered") or ""))
+        if m:
+            year = int(m.group(0))
+        season = str(mal.get("premiered") or "").split(" ")[0] or None
+        try:
+            rating = float(mal["score"]) if mal.get("score") is not None else None
+        except (TypeError, ValueError):
+            rating = None
+        title = mal.get("title") or info.get("title")
+        if not title:
+            return None
+        external_ids: Dict[str, Any] = {"anilist": alid}
+        if mal_id:
+            external_ids["mal"] = str(mal_id)
+        return AnimeInfo(
+            id=f"anivault:{alid}",
+            title=str(title),
+            title_english=mal.get("titleEnglish") or None,
+            title_japanese=mal.get("titleJapanese") or None,
+            synopsis=mal.get("synopsis") or None,
+            image_url=mal.get("image") or None,
+            type=str(mal.get("type") or "TV"),
+            episodes=mal.get("episodes") or info.get("episodeCount"),
+            status=str(mal.get("status") or "Unknown"),
+            genres=[str(g) for g in mal.get("genres") or []],
+            rating=rating,
+            year=year,
+            season=season,
+            studios=[str(s) for s in mal.get("studios") or []],
+            external_ids=external_ids,
+            source_metadata={
+                "site": "Anivault",
+                "mount": "anivault",
+                "anilist_id": alid,
+                "mal_id": str(mal_id) if mal_id else None,
+            },
+        )
+
+    async def get_episode_streams(self, anime: AnimeInfo, number: int) -> List[StreamSource]:
+        alid = (anime.external_ids or {}).get("anilist")
+        if not alid and anime.id.startswith("anivault:"):
+            alid = anime.id.split(":", 1)[1]
+        if not alid:
+            return []
+        out: List[StreamSource] = []
+        for source in self.sources:
+            for kind in ("sub", "dub"):
+                url = f"{self.base_url}/api/watch/{source}/{quote(str(alid), safe='')}/{number}/{kind}"
+                data = await self._json(url)
+                if not isinstance(data, dict) or data.get("error"):
+                    continue
+                m3u8 = data.get("m3u8")
+                proxy = data.get("hlsProxyUrl")
+                ref = data.get("embedUrl")
+                if not m3u8 and not proxy:
+                    continue
+                refs = [ref] if ref else []
+                if m3u8:
+                    out.append(StreamSource(
+                        site_name=f"Anivault:{source}",
+                        url=m3u8,
+                        is_m3u8=".m3u8" in m3u8,
+                        quality=[kind],
+                        servers=refs,
+                        last_checked=datetime.now(),
+                    ))
+                if proxy:
+                    out.append(StreamSource(
+                        site_name=f"Anivault:{source} (proxy)",
+                        url=proxy,
+                        is_m3u8=True,
+                        quality=[kind],
+                        servers=refs,
+                        last_checked=datetime.now(),
+                    ))
+                break
+            if out:
+                break
+        return out
+
+
+# ==================== API FASTAPI ====================
+_consumet_bases = [
+    b.strip() for b in os.getenv("CONSUMET_BASES", ",".join(DEFAULT_CONSUMET)).split(",") if b.strip()
+]
+consumet_provider: Optional[ConsumetProvider] = ConsumetProvider(_consumet_bases) if _consumet_bases else None
+anivault_provider = AnivaultProvider(
+    os.getenv("ANIVAULT_URL", DEFAULT_ANIVAULT),
+    [s.strip() for s in os.getenv("ANIVAULT_SOURCES", ",".join(DEFAULT_ANIVAULT_SOURCES)).split(",") if s.strip()],
+)
+providers: List[BaseProvider] = sorted(
+    [p for p in (consumet_provider, anivault_provider) if p is not None],
+    key=lambda p: p.priority,
+    reverse=True,
+)
+
+
+def _provider_for(anime_id: str) -> Optional[BaseProvider]:
+    """Escolhe o provedor pelo prefixo do id ('anivault:...' ou 'mount:...' do Consumet)."""
+    if anime_id.startswith("anivault:"):
+        return anivault_provider
+    return consumet_provider
+
+anime_cache: Dict[str, AnimeInfo] = {}
+episode_cache: Dict[str, tuple] = {}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    for p in providers:
+        await p.initialize()
+    logger.info(
+        "Anime API started (providers=%s, bases=%s, anivault=%s)",
+        [p.name for p in providers],
+        consumet_provider.bases if consumet_provider else [],
+        anivault_provider.base_url,
+    )
+    try:
+        yield
+    finally:
+        for p in providers:
+            await p.close()
+        logger.info("Anime API stopped")
+
+
+app = FastAPI(
+    title="FunAnim API",
+    description="API pessoal para busca e streaming de animes (Anivault e Consumet) que serve o site FunAnim",
+    version="2.1.0",
+    lifespan=lifespan,
+)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# Modelos Pydantic
+class SearchRequest(BaseModel):
+    query: str
+
+
+class EpisodeRequest(BaseModel):
+    anime_id: str
+    episode_number: int
+
+
+class ErrorResponse(BaseModel):
+    error: str
+    detail: Optional[str] = None
+
+
+async def _get_anime(anime_id: str) -> Optional[AnimeInfo]:
+    cached = anime_cache.get(anime_id)
+    if cached and is_fresh(cached.last_updated, 3600):
+        return cached
+    p = _provider_for(anime_id)
+    if p is None:
+        return None
+    anime = await p.get_anime(anime_id)
+    if anime:
+        anime.last_updated = datetime.now()
+        anime_cache[anime_id] = anime
+    return anime
+
+
+def _title_keys(a: AnimeInfo) -> set:
+    return {k for k in (norm_title(a.title), norm_title(a.title_english), norm_title(a.title_japanese)) if k}
+
+
+@app.get("/health")
+async def health_check():
+    """Verifica se o Consumet e a Anivault respondem."""
+    source_health: Dict[str, bool] = {}
+    for p in providers:
+        try:
+            source_health[p.name] = bool(await p.probe())
+        except Exception as e:
+            p.last_error = str(e)
+            source_health[p.name] = False
+    healthy = sum(1 for ok in source_health.values() if ok)
+    failing = next((p for p in providers if not source_health.get(p.name) and p.last_error), None)
+    return {
+        "status": "healthy" if healthy else "degraded",
+        "healthy_sources": healthy,
+        "total_sources": len(providers),
+        "source_health": source_health,
+        "mounts": consumet_provider.mounts if consumet_provider else [],
+        "anivault_url": anivault_provider.base_url,
+        "last_error": failing.last_error if failing else None,
+    }
+
+
+@app.get("/search")
+async def search_animes(
+    q: str = Query(..., min_length=1, max_length=100, description="Termo de busca"),
+    limit: int = Query(10, ge=1, le=50, description="Número máximo de resultados"),
+    offset: int = Query(0, ge=0, description="Offset para paginação")
+):
+    """Busca animes em todos os provedores (Anivault e mounts Consumet)."""
+    try:
+        merged: Dict[str, AnimeInfo] = {}
+        seen: set = set()
+        sources: Dict[str, Any] = {}
+        for p in providers:
+            try:
+                part = await p.search(q, limit=limit + offset)
+            except Exception as e:
+                logger.error(f"Search error ({p.name}): {e}")
+                sources[p.name.lower()] = {"results": 0, "errors": [str(e)]}
+                continue
+            report = getattr(p, "last_search_report", {}) or {}
+            if p is consumet_provider:
+                sources.update(report)
+            else:
+                sources[p.name.lower()] = report.get(p.name.lower(), {})
+            for anime in part:
+                keys = _title_keys(anime)
+                if keys & seen:
+                    continue
+                seen |= keys
+                merged[anime.id] = anime
+        results = list(merged.values())[:limit + offset]
+        page = results[offset:offset + limit]
+        for anime in page:
+            anime.last_updated = datetime.now()
+            anime_cache[anime.id] = anime
+        return {
+            "query": q,
+            "total_found": len(results),
+            "returned": len(page),
+            "sources": sources,
+            "animes": [anime.to_dict() for anime in page]
+        }
+    except Exception as e:
+        logger.error(f"Search error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/anime/{anime_id}")
+async def get_anime_details(anime_id: str):
+    """Detalhes de um anime. Formato do id: 'mount:consumet_id' (ex.: animekai:naruto-xyz)."""
+    try:
+        anime_info = await _get_anime(anime_id)
+        if not anime_info:
+            raise HTTPException(status_code=404, detail="Anime not found")
+        return {
+            "anime": anime_info.to_dict(),
+            "source": anime_info.source_metadata.get('site', 'unknown')
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Get anime details error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/anime/{anime_id}/episode/{episode_number}/streams")
+async def get_episode_streams(
+    anime_id: str = Path(..., description="ID do anime"),
+    episode_number: int = Path(..., ge=1, description="Número do episódio"),
+    include_fallback: bool = Query(True, description="Incluir streams de fallback")
+):
+    """Obtém streams para um episódio específico."""
+    anime = await _get_anime(anime_id)
+    if not anime:
+        raise HTTPException(status_code=404, detail="Anime not found")
+
+    cache_key = f"{anime_id}_ep{episode_number}"
+    hit = episode_cache.get(cache_key)
+    if hit and is_fresh(hit[0], 1800):
+        streams = hit[1]
+    else:
+        try:
+            p = _provider_for(anime.id)
+            streams = await p.get_episode_streams(anime, episode_number) if p else []
+        except Exception as e:
+            logger.error(f"Get episode streams error: {e}")
+            raise HTTPException(status_code=500, detail=str(e))
+        if streams:
+            episode_cache[cache_key] = (datetime.now(), streams)
+
+    streaming = AnimeEpisodeStreaming(
+        anime_id=anime_id,
+        episode_number=episode_number,
+        streams=streams,
+        fallback_streams=streams[1:] if include_fallback else [],
+        primary_stream=streams[0] if streams else None,
+        all_sources_available=bool(streams),
+        last_scraped=datetime.now(),
+    )
+    return streaming.to_dict()
+
+
+# ==================== LANÇAMENTOS RECENTES POR GÊNERO ====================
+# Os lançamentos vêm do AniList (temporada atual, ordenados por popularidade).
+# O id devolvido é "anivault:{id AniList}", então detalhes e episódios usam o provedor Anivault.
+DISCOVER_TTL = 1800          # 30 minutos de cache
+DISCOVER_POR_GENERO = 12     # máximo de animes por gênero
+
+DISCOVER_QUERY = """
+query ($season: MediaSeason, $seasonYear: Int) {
+  Page(perPage: 50) {
+    media(type: ANIME, season: $season, seasonYear: $seasonYear, sort: POPULARITY_DESC, isAdult: false) {
+      id
+      title { romaji english native }
+      description(asHtml: false)
+      coverImage { extraLarge large }
+      genres
+      episodes
+      format
+      status
+      averageScore
+      season
+      seasonYear
+      studios(isMain: true) { nodes { name } }
+    }
+  }
+}
+"""
+
+# Ordem em que os gêneros aparecem na página principal.
+GENRE_ORDER = [
+    "Action", "Adventure", "Fantasy", "Comedy", "Drama", "Romance",
+    "Sci-Fi", "Mystery", "Supernatural", "Slice of Life", "Horror", "Sports",
+]
+GENRE_LABELS = {
+    "Action": "Ação",
+    "Adventure": "Aventura",
+    "Fantasy": "Fantasia",
+    "Comedy": "Comédia",
+    "Drama": "Drama",
+    "Romance": "Romance",
+    "Sci-Fi": "Ficção Científica",
+    "Mystery": "Mistério",
+    "Supernatural": "Sobrenatural",
+    "Slice of Life": "Slice of Life",
+    "Horror": "Terror",
+    "Sports": "Esporte",
+}
+SEASON_LABELS = {"WINTER": "Inverno", "SPRING": "Primavera", "SUMMER": "Verão", "FALL": "Outono"}
+
+_discover_cache: Dict[str, Any] = {"key": None, "when": None, "payload": None}
+
+
+def _current_season() -> tuple:
+    """Temporada de anime atual (estações do hemisfério norte, como no AniList)."""
+    now = datetime.now()
+    if now.month <= 3:
+        return "WINTER", now.year
+    if now.month <= 6:
+        return "SPRING", now.year
+    if now.month <= 9:
+        return "SUMMER", now.year
+    return "FALL", now.year
+
+
+def _clean_synopsis(text: Any) -> Optional[str]:
+    """Remove as tags HTML da sinopse do AniList e normaliza os espaços."""
+    if not isinstance(text, str):
+        return None
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip() or None
+
+
+def _anilist_to_anime(item: Dict[str, Any]) -> Optional[AnimeInfo]:
+    """Converte um anime do AniList no mesmo formato usado pela API."""
+    if not isinstance(item, dict):
+        return None
+    alid = item.get("id")
+    title_obj = item.get("title") or {}
+    title = title_obj.get("romaji") or title_obj.get("english") or title_obj.get("native")
+    if not alid or not title:
+        return None
+    cover = item.get("coverImage") or {}
+    average = item.get("averageScore")
+    try:
+        score = float(average) if average is not None else None
+    except (TypeError, ValueError):
+        score = None
+    studios = [
+        str(s["name"])
+        for s in ((item.get("studios") or {}).get("nodes") or [])
+        if isinstance(s, dict) and s.get("name")
+    ]
+    return AnimeInfo(
+        id=f"anivault:{alid}",
+        title=str(title),
+        title_english=title_obj.get("english") or None,
+        title_japanese=title_obj.get("native") or None,
+        synopsis=_clean_synopsis(item.get("description")),
+        image_url=cover.get("extraLarge") or cover.get("large") or None,
+        type=str(item.get("format") or "TV"),
+        episodes=item.get("episodes"),
+        status=str(item.get("status") or "Unknown"),
+        genres=[str(g) for g in item.get("genres") or [] if g],
+        rating=round(score / 10, 2) if score is not None else None,
+        year=item.get("seasonYear") or None,
+        season=item.get("season") or None,
+        studios=studios,
+        score=score,
+        external_ids={"anilist": str(alid)},
+        source_metadata={
+            "site": "AniList",
+            "mount": "anivault",
+            "anilist_id": str(alid),
+            "discover": True,
+        },
+    )
+
+
+async def _anilist_season(season: str, year: int) -> Optional[List[Dict[str, Any]]]:
+    """Busca os animes da temporada no AniList. Devolve None se a consulta falhar."""
+    try:
+        async with aiohttp.ClientSession(
+            headers={"User-Agent": "FunAnim/1.0"},
+            timeout=aiohttp.ClientTimeout(total=25),
+        ) as session:
+            async with session.post(
+                ANILIST_URL,
+                json={"query": DISCOVER_QUERY, "variables": {"season": season, "seasonYear": year}},
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning("AniList discover: HTTP %s", resp.status)
+                    return None
+                payload = await resp.json(content_type=None)
+    except Exception as e:
+        logger.warning("AniList discover falhou: %s", e)
+        return None
+    page = ((payload or {}).get("data") or {}).get("Page") or {}
+    media = page.get("media")
+    return media if isinstance(media, list) else None
+
+
+@app.get("/discover")
+async def discover_animes():
+    """Lançamentos da temporada atual, agrupados por gênero (dados do AniList)."""
+    season, year = _current_season()
+    key = f"{season}:{year}"
+    now = datetime.now()
+    if _discover_cache["key"] == key and is_fresh(_discover_cache["when"], DISCOVER_TTL):
+        return _discover_cache["payload"]
+
+    media = await _anilist_season(season, year)
+    if media is None:
+        # Se o AniList falhar, ainda serve a última lista guardada (se existir).
+        if _discover_cache["payload"]:
+            stale = dict(_discover_cache["payload"])
+            stale["stale"] = True
+            return stale
+        raise HTTPException(status_code=502, detail="Não foi possível buscar os lançamentos no AniList")
+    if not media:
+        raise HTTPException(status_code=502, detail="O AniList não devolveu lançamentos para esta temporada")
+
+    animes = [a for a in (_anilist_to_anime(item) for item in media) if a]
+    for anime in animes:
+        anime.last_updated = now
+        anime_cache[anime.id] = anime
+
+    grouped: Dict[str, List[AnimeInfo]] = {}
+    for anime in animes:
+        for genre in anime.genres:
+            if genre in GENRE_LABELS:
+                grouped.setdefault(genre, []).append(anime)
+
+    sections = [
+        {
+            "key": genre,
+            "name": GENRE_LABELS[genre],
+            "animes": [a.to_dict() for a in grouped[genre][:DISCOVER_POR_GENERO]],
+        }
+        for genre in GENRE_ORDER
+        if grouped.get(genre)
+    ]
+    payload = {
+        "season": season,
+        "season_year": year,
+        "season_label": SEASON_LABELS.get(season, season),
+        "updated_at": now.isoformat(),
+        "total_animes": len(animes),
+        "featured": animes[0].to_dict() if animes else None,
+        "genres": sections,
+    }
+    _discover_cache.update({"key": key, "when": now, "payload": payload})
+    return payload
+
+
+@app.get("/stats")
+async def get_stats():
+    """Estatísticas da API e estado das bases."""
+    now = time.time()
+    return {
+        "cached_animes": len(anime_cache),
+        "cached_episodes": len(episode_cache),
+        "active_providers": sum(1 for p in providers if p.is_healthy),
+        "total_providers": len(providers),
+        "providers": [{"name": p.name, "healthy": p.is_healthy} for p in providers],
+        "resolved_animes": len(consumet_provider._resolved) if consumet_provider else 0,
+        "bases": [
+            {"url": b, "cooldown": consumet_provider._dead_until.get(b, 0) > now}
+            for b in (consumet_provider.bases if consumet_provider else [])
+        ],
+        "anivault_url": anivault_provider.base_url,
+        "mounts": consumet_provider.mounts if consumet_provider else [],
+    }
+
+
 
 
 # ==================== ANIMEFIRE API INTEGRATION ====================
@@ -39,91 +1186,56 @@ ANIMEFIRE_BASE = "https://api.animefire.one"
 class AnimeFireClient:
     def __init__(self):
         self.base = ANIMEFIRE_BASE
-        self.session = None
 
-    async def _get_session(self):
-        if self.session is None or self.session.closed:
-            self.session = aiohttp.ClientSession(
-                headers={
+    async def _get_json(self, path: str, **kwargs) -> Optional[dict]:
+        import aiohttp
+        async with aiohttp.ClientSession() as session:
+            try:
+                headers = {
                     "User-Agent": "Mozilla/5.0 (compatible; FunAnim/1.0)",
                     "Accept": "application/json",
                 }
-            )
-        return self.session
-
-    async def close(self):
-        if self.session and not self.session.closed:
-            await self.session.close()
-
-    async def get_popular(self, page: int = 1):
-        """Get popular/anime listing"""
-        session = await self._get_session()
-        url = self.base + "/animes"
-        params = {"page": str(page), "v": "3"}
-        async with session.get(url, params=params) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json()
-            return data.get("data", [])
-
-    async def get_anime_details(self, slug: str):
-        """Get anime details by slug"""
-        session = await self._get_session()
-        url = self.base + "/animes/" + slug
-        async with session.get(url) as resp:
-            if resp.status != 200:
+                async with session.get(self.base + path, headers=headers, **kwargs) as resp:
+                    if resp.status == 200:
+                        return await resp.json()
+                    return None
+            except Exception:
                 return None
-            return await resp.json()
 
-    async def get_episode_streams(self, slug: str, episode: str):
-        """Get episode stream URLs"""
-        session = await self._get_session()
-        url = self.base + "/animes/" + slug + "/" + episode
-        async with session.get(url) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json()
-            return data.get("data", [])
+    async def get_popular(self, page: int = 1) -> List[dict]:
+        data = await self._get_json("/animes", params={"page": str(page), "v": "3"})
+        if data and "data" in data:
+            return data["data"]
+        return []
 
-    async def search(self, query: str, limit: int = 24):
-        """Search for anime"""
-        session = await self._get_session()
-        url = self.base + "/animes"
-        params = {"q": query, "limit": str(limit)}
-        async with session.get(url, params=params) as resp:
-            if resp.status != 200:
-                return []
-            data = await resp.json()
-            return data.get("animes", [])
+    async def search(self, query: str, limit: int = 24) -> List[dict]:
+        data = await self._get_json("/animes", params={"q": query, "limit": str(limit)})
+        if data and "animes" in data:
+            return data["animes"]
+        return []
+
+    async def get_details(self, slug: str) -> Optional[dict]:
+        return await self._get_json(f"/animes/{slug}")
+
+    async def get_episode_streams(self, slug: str, episode: str) -> List[dict]:
+        data = await self._get_json(f"/animes/{slug}/{episode}")
+        if data and "data" in data:
+            return data["data"]
+        return []
 
 
 # Create global client
 animefire = AnimeFireClient()
 
 
-# ==================== FASTAPI APP ====================
-
-app = FastAPI(title="FunAnim API", version="1.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Serve static files from web/
-app.mount("/", StaticFiles(directory="web", html=True), name="static")
-
-
 @app.on_event("shutdown")
-async def shutdown_event():
-    await animefire.close()
+async def animefire_shutdown():
+    pass  # Cliente aiohttp é criado por sessão
 
 
 @app.get("/animefire/popular")
 async def animefire_popular(page: int = 1):
-    """Get popular anime from AnimeFire"""
+    """Popular anime do AnimeFire"""
     try:
         items = await animefire.get_popular(page)
         return {"animes": items, "source": "animefire"}
@@ -133,7 +1245,7 @@ async def animefire_popular(page: int = 1):
 
 @app.get("/animefire/search")
 async def animefire_search(q: str, limit: int = 24):
-    """Search anime from AnimeFire"""
+    """Busca anime no AnimeFire"""
     try:
         items = await animefire.search(q, limit)
         return {"animes": items, "source": "animefire"}
@@ -143,9 +1255,9 @@ async def animefire_search(q: str, limit: int = 24):
 
 @app.get("/animefire/details/{slug}")
 async def animefire_details(slug: str):
-    """Get anime details from AnimeFire"""
+    """Detalhes do anime no AnimeFire"""
     try:
-        data = await animefire.get_anime_details(slug)
+        data = await animefire.get_details(slug)
         if data is None:
             raise HTTPException(status_code=404, detail="Anime not found")
         return {"anime": data, "source": "animefire"}
@@ -157,15 +1269,25 @@ async def animefire_details(slug: str):
 
 @app.get("/animefire/streams/{slug}/{episode}")
 async def animefire_streams(slug: str, episode: str):
-    """Get episode stream URLs from AnimeFire"""
+    """Streams do episódio no AnimeFire"""
     try:
         streams = await animefire.get_episode_streams(slug, episode)
         return {"streams": streams, "source": "animefire"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+# ==================== SITE (ARQUIVOS ESTÁTICOS) ====================
+# O mount vem depois das rotas da API, então /search, /discover, /anime... continuam valendo.
+WEB_DIR = FilePath(__file__).resolve().parent / "web"
+if WEB_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="funanim")
+else:
+    logger.warning("Pasta do site não encontrada: %s", WEB_DIR)
 
+
+# ==================== Ponto de Entrada Principal ====================
 if __name__ == "__main__":
-    import uvicorn
-    port = int(os.environ.get("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    host = "0.0.0.0"
+    port = int(os.getenv("PORT", "8000"))
+    logger.info(f"Starting Anime Scraper API on {host}:{port}")
+    uvicorn.run(app, host=host, port=port)
