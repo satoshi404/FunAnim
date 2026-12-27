@@ -1236,9 +1236,14 @@ class AnimeFireClient:
         return []
 
     async def search(self, query: str, limit: int = 24) -> List[dict]:
-        data = await self._get_json("/animes", params={"q": query, "limit": str(limit)})
-        if data and "animes" in data:
-            return data["animes"]
+        data = await self._get_json("/animes/pesquisar", params={"q": query, "limit": str(limit), "page": "1"})
+        if data:
+            if isinstance(data, list):
+                return data[:limit]
+            if "data" in data:
+                return data["data"][:limit]
+            if "animes" in data:
+                return data["animes"][:limit]
         return []
 
     async def get_details(self, slug: str) -> Optional[dict]:
