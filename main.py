@@ -1247,12 +1247,12 @@ class AnimeFireClient:
         return []
 
     async def get_details(self, slug: str) -> Optional[dict]:
-        return await self._get_json(f"/animes/{slug}")
+        return await self._get_json(f"/anime/{slug}")
 
     async def get_episode_streams(self, slug: str, episode: str) -> List[dict]:
-        data = await self._get_json(f"/animes/{slug}/{episode}")
+        data = await self._get_json(f"/episode/{episode}")
         if data and "data" in data:
-            return data["data"]
+            return data["data"].get("streams", [])
         return []
 
 
