@@ -215,6 +215,16 @@ DEFAULT_CONSUMET = [
     "https://consumet-api.vercel.app",
 ]
 DEFAULT_MOUNTS = ("animekai", "zoro", "gogoanime", "animepahe")
+# Rotas de catálogo/recentes de cada mount Consumet (todas devolvem animes legendados).
+CONSUMET_LIST_PATHS = {
+    "animekai": ("new-releases", "latest-completed", "recent-added", "tv"),
+    "zoro": ("top-airing", "most-popular", "latest-completed", "recent-added", "tv"),
+    "gogoanime": ("top-airing", "popular", "recent-episodes", "anime-list"),
+}
+DEFAULT_CONSUMET_LIST_PATHS = (
+    "new-releases", "top-airing", "most-popular", "popular",
+    "latest-completed", "recent-added",
+)
 
 # Consulta usada só como fallback: descobre títulos alternativos (romaji, japonês, sinônimos)
 # quando o Consumet não acha nada pelo termo digitado.
@@ -542,6 +552,41 @@ class ConsumetProvider(BaseProvider):
         if not isinstance(data, dict):
             return None
         return self._to_anime(mount, data)
+
+    async def list_animes(self, limit_per_mount: int = 30) -> List[AnimeInfo]:
+        """Lista animes legendados do catálogo de cada mount do Consumet."""
+        if not self.bases or not self.mounts:
+            return []
+
+        async def one(mount: str) -> List[AnimeInfo]:
+            paths = CONSUMET_LIST_PATHS.get(mount, DEFAULT_CONSUMET_LIST_PATHS)
+            for path in paths:
+                data = await self._fetch(f"/anime/{mount}/{path}", params={"page": 1})
+                if data is None:
+                    continue
+                out: List[AnimeInfo] = []
+                for item in self._items(data):
+                    anime = self._to_anime(mount, item)
+                    if not anime:
+                        continue
+                    anime.source_metadata = {**(anime.source_metadata or {}), "audio": "Legendado"}
+                    anime.last_updated = datetime.now()
+                    anime_cache[anime.id] = anime
+                    out.append(anime)
+                    if len(out) >= limit_per_mount:
+                        break
+                if out:
+                    return out
+            return []
+
+        parts = await asyncio.gather(*(one(m) for m in self.mounts), return_exceptions=True)
+        animes: List[AnimeInfo] = []
+        for part in parts:
+            if isinstance(part, Exception):
+                logger.warning("Consumet catálogo falhou: %s", part)
+                continue
+            animes.extend(part)
+        return animes
 
     async def get_episode_streams(self, anime: AnimeInfo, number: int) -> List[StreamSource]:
         resolved = await self._resolve(anime)
@@ -1241,14 +1286,31 @@ async def discover_animes():
         if grouped.get(genre)
     ]
 
-    # Seções do AnimeFire: dublados e legendados (o site tem os dois).
+    # Seções Dublados e Legendados: juntam as APIs.
+    # Os legendados do AnimeFire vêm primeiro; os animes da temporada do AniList
+    # e os legendados das outras APIs (Anivault/Consumet) entram só quando o
+    # AnimeFire não tem o mesmo anime.
     try:
-        af_secoes = await _buscar_animefire_secoes()
-        for key, name in (
-            ("dublados", "Dublados (AnimeFire)"),
-            ("legendados", "Legendados (AnimeFire)"),
-        ):
-            lista = af_secoes.get(key) or []
+        af_secoes, outras_leg = await asyncio.gather(
+            _buscar_animefire_secoes(),
+            _buscar_outras_apis_legendados(),
+            return_exceptions=True,
+        )
+        if isinstance(af_secoes, Exception):
+            logger.error(f"Erro ao buscar AnimeFire: {af_secoes}")
+            af_secoes = {}
+        if isinstance(outras_leg, Exception):
+            logger.warning(f"Erro ao buscar legendados das outras APIs: {outras_leg}")
+            outras_leg = []
+        secoes_combinadas = (
+            ("dublados", "Dublados", af_secoes.get("dublados") or []),
+            (
+                "legendados",
+                "Legendados",
+                _merge_animes_af_first(af_secoes.get("legendados") or [], animes + outras_leg),
+            ),
+        )
+        for key, name, lista in secoes_combinadas:
             if lista:
                 sections.append({
                     "key": key,
@@ -1675,6 +1737,43 @@ async def _buscar_animefire_secoes(pages: int = AF_DISCOVER_PAGES) -> Dict[str, 
         if "legendado" in audio:
             legendados.append(ai)
     return {"dublados": dublados, "legendados": legendados}
+
+
+async def _buscar_outras_apis_legendados() -> List[AnimeInfo]:
+    """Legendados das outras APIs que o site usa (Anivault/Consumet).
+    A Anivault usa os dados do AniList, que já entram pela temporada; o Consumet
+    fornece o catálogo/recentes dos seus mounts. Listas vazias são ignoradas."""
+    animes: List[AnimeInfo] = []
+    if consumet_provider is not None:
+        try:
+            animes.extend(await consumet_provider.list_animes())
+        except Exception as e:
+            logger.warning("Consumet catálogo falhou: %s", e)
+    saida: List[AnimeInfo] = []
+    vistos: set = set()
+    for anime in animes:
+        chaves = _title_keys(anime)
+        if not chaves or chaves & vistos:
+            continue
+        vistos |= chaves
+        saida.append(anime)
+    return saida
+
+
+def _merge_animes_af_first(af_list: List[AnimeInfo], other_list: List[AnimeInfo]) -> List[AnimeInfo]:
+    """Junta duas listas de animes; a primeira (AnimeFire) tem preferência.
+    Um anime da outra API só entra se não existir um anime com o mesmo título."""
+    merged: List[AnimeInfo] = list(af_list)
+    vistos: set = set()
+    for a in af_list:
+        vistos |= _title_keys(a)
+    for a in other_list:
+        chaves = _title_keys(a)
+        if not chaves or chaves & vistos:
+            continue
+        merged.append(a)
+        vistos |= chaves
+    return merged
 
 
 # ==================== FONTES DE TODAS AS APIS ====================

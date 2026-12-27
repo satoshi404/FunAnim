@@ -332,10 +332,8 @@
   function fonteAnime(anime) {
     const meta = anime && anime.source_metadata;
     if (!meta || typeof meta !== "object") return "";
-    const site = typeof meta.site === "string" ? meta.site : "";
-    const audio = typeof meta.audio === "string" ? meta.audio : "";
-    if (!site) return "";
-    return audio ? site + " · " + audio : site;
+    // Mostra só o áudio (Dublado/Legendado). O nome da API fica interno.
+    return typeof meta.audio === "string" ? meta.audio : "";
   }
 
   function cardAnime(anime) {
@@ -376,7 +374,7 @@
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       discover = await resp.json();
     } catch (_) {
-      discoverErro = "Não foi possível carregar os lançamentos. Verifique se a API está rodando e se o AniList está acessível.";
+      discoverErro = "Não foi possível carregar os lançamentos. Verifique se a API está rodando.";
     } finally {
       carregandoDiscover = false;
       renderHome();
@@ -535,7 +533,7 @@
           h("div", { class: "estado-icone" }, "🔍"),
           h("p", {}, "Nenhum anime encontrado para “" + q + "”."),
           fontesComErro.length
-            ? h("p", {}, "Algumas fontes não responderam (" + fontesComErro.join(", ") + "). Verifique se o Anivault está rodando.")
+            ? h("p", {}, "Algumas fontes não responderam. Tente novamente mais tarde.")
             : h("p", {}, "Tente outro nome ou um título alternativo.")
         );
         return;
@@ -602,7 +600,7 @@
     grade.replaceChildren();
     carregando.hidden = false;
     carregando.className = "estado";
-    carregando.textContent = "Carregando catálogo do AnimeFire...";
+    carregando.textContent = "Carregando catálogo...";
 
     try {
       const resp = await fetch("/animefire/catalogo?page=" + encodeURIComponent(pagina), { headers: { Accept: "application/json" } });
@@ -634,7 +632,7 @@
       carregando.hidden = false;
       carregando.className = "estado estado-erro";
       carregando.replaceChildren(
-        h("p", {}, "Não foi possível carregar o catálogo do AnimeFire."),
+        h("p", {}, "Não foi possível carregar o catálogo."),
         h("button", { class: "btn btn-primario", type: "button", onclick: () => carregarCatalogo(pagina) }, "Tentar novamente")
       );
     }
@@ -657,7 +655,12 @@
   let animeAtual = null;
   let epAtual = null;
   let streamsAtuais = [];
+  let streamsRotulos = [];
   let streamIdx = -1;
+
+  function rotuloAtual(i) {
+    return streamsRotulos[i] || "atual";
+  }
   let hls = null;
 
   function destruirPlayer() {
@@ -675,17 +678,33 @@
     }
   }
 
+  function tipoAudioStream(s) {
+    const texto = [s.audio, ...(Array.isArray(s.quality) ? s.quality : []), s.site_name]
+      .filter(Boolean).join(" ").toLowerCase();
+    if (/dublado|\bdub\b/.test(texto)) return "Dublado";
+    return "Legendado";
+  }
+
   function ordenarStreams(lista) {
     const validos = (Array.isArray(lista) ? lista : []).filter((s) => s && typeof s.url === "string" && s.url);
     const comProxy = validos.filter((s) => /proxy/i.test(String(s.site_name || "")));
     const diretos = validos.filter((s) => !/proxy/i.test(String(s.site_name || "")));
-    return [...comProxy, ...diretos];
+    const ordenados = [...comProxy, ...diretos];
+    // Dublado primeiro; a ordenação mantém a ordem relativa dentro de cada áudio.
+    return ordenados.sort((a, b) => (tipoAudioStream(a) === "Dublado" ? 0 : 1) - (tipoAudioStream(b) === "Dublado" ? 0 : 1));
   }
 
-  function rotuloStream(s) {
-    const nome = s.site_name || "Fonte";
-    const qual = Array.isArray(s.quality) && s.quality.length ? rotuloQualidade(s.quality[0]) : "";
-    return qual ? nome + " · " + qual : nome;
+  // Rótulos do seletor: "Dublado", "Legendado 1", "Legendado 2"...
+  function rotulosAudio(lista) {
+    const audios = lista.map(tipoAudioStream);
+    const total = {};
+    for (const a of audios) total[a] = (total[a] || 0) + 1;
+    const vistos = {};
+    return audios.map((a) => {
+      if (total[a] <= 1) return a;
+      vistos[a] = (vistos[a] || 0) + 1;
+      return a + " " + vistos[a];
+    });
   }
 
   async function abrirAnime(id) {
@@ -717,7 +736,7 @@
       conteudo.replaceChildren(h("div", { class: "estado estado-erro" },
         h("p", {}, e.message === "nao_encontrado"
           ? "Anime não encontrado."
-          : "Não foi possível carregar os detalhes. Verifique se a API e o Anivault estão rodando."),
+          : "Não foi possível carregar os detalhes. Verifique se a API está rodando."),
         h("a", { class: "btn btn-primario", href: "#/" }, "Voltar ao início")
       ));
     }
@@ -776,7 +795,7 @@
     // ---- Player ----
     const video = h("video", { id: "player", controls: true, playsinline: true, preload: "metadata" });
     const avisoEl = h("div", { class: "player-aviso" });
-    const selectFonte = h("select", { "aria-label": "Escolher fonte do vídeo", hidden: true });
+    const selectFonte = h("select", { "aria-label": "Escolher áudio do vídeo", hidden: true });
     const playerTitulo = h("h2", { class: "player-titulo" }, "Player");
     selectFonte.addEventListener("change", () => {
       const i = Number(selectFonte.value);
@@ -785,7 +804,7 @@
     const areaPlayer = h("section", { class: "player-area", "aria-label": "Player de vídeo" },
       h("div", { class: "player-topo" },
         playerTitulo,
-        h("label", { class: "player-fonte" }, "Fonte:", selectFonte)
+        h("label", { class: "player-fonte" }, "Áudio:", selectFonte)
       ),
       h("div", { class: "player-video" }, video, avisoEl)
     );
@@ -821,7 +840,7 @@
       const ehHls = stream.is_m3u8 === true || (stream.is_m3u8 !== false && /\.m3u8/i.test(url));
       if (!ehHls) {
         video.src = url;
-        video.addEventListener("error", () => tentarProxima("A fonte “" + (stream.site_name || "atual") + "” falhou."), { once: true });
+        video.addEventListener("error", () => tentarProxima("O áudio “" + rotuloAtual(indice) + "” falhou."), { once: true });
         const p = video.play();
         if (p && typeof p.catch === "function") p.catch(() => { /* autoplay bloqueado */ });
       } else if (Hls && typeof Hls.isSupported === "function" && Hls.isSupported()) {
@@ -829,7 +848,7 @@
         hls = player;
         player.on(Hls.Events.ERROR, (_ev, data) => {
           if (data && data.fatal && hls === player) {
-            tentarProxima("A fonte “" + (stream.site_name || "atual") + "” falhou.");
+            tentarProxima("O áudio “" + rotuloAtual(indice) + "” falhou.");
           }
         });
         player.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -842,7 +861,7 @@
         player.attachMedia(video);
       } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
         video.src = url;
-        video.addEventListener("error", () => tentarProxima("A fonte “" + (stream.site_name || "atual") + "” falhou."), { once: true });
+        video.addEventListener("error", () => tentarProxima("O áudio “" + rotuloAtual(indice) + "” falhou."), { once: true });
         const p = video.play();
         if (p && typeof p.catch === "function") p.catch(() => { /* autoplay bloqueado */ });
       } else {
@@ -860,6 +879,7 @@
       $$(".ep-btn", conteudo).forEach((b) => b.classList.toggle("ativo", Number(b.dataset.ep) === n));
       playerTitulo.textContent = "Episódio " + n;
       streamsAtuais = [];
+      streamsRotulos = [];
       streamIdx = -1;
       selectFonte.hidden = true;
       selectFonte.replaceChildren();
@@ -878,7 +898,8 @@
           mostrarAviso("Nenhuma fonte para o episódio " + n, "As fontes podem ainda não ter este episódio. Tente outro ou volte mais tarde.");
           return;
         }
-        selectFonte.replaceChildren(...streamsAtuais.map((s, i) => h("option", { value: String(i) }, rotuloStream(s))));
+        streamsRotulos = rotulosAudio(streamsAtuais);
+        selectFonte.replaceChildren(...streamsAtuais.map((s, i) => h("option", { value: String(i) }, streamsRotulos[i])));
         selectFonte.hidden = streamsAtuais.length < 2;
         tocarStream(0, false);
       } catch (_) {
