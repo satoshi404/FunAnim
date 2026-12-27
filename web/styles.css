@@ -117,6 +117,20 @@ a { color: inherit; text-decoration: none; }
 .busca-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
 
 .acoes { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  height: 42px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--texto);
+  font-weight: 600;
+  font-size: 0.9rem;
+  transition: border-color var(--transicao), transform var(--transicao);
+}
+.nav-link:hover { border-color: var(--acento); transform: translateY(-1px); }
 .fav-link {
   position: relative;
   display: grid;
@@ -487,6 +501,7 @@ main {
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+.card-fonte { margin: 2px 0 0; color: var(--texto-suave); font-size: 0.72rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.85; }
 .card-meta {
   margin: 0 2px;
   color: var(--texto-suave);
@@ -500,6 +515,23 @@ main {
   /* usado apenas em destaques dentro da página de detalhes, se preciso */
   display: contents;
 }
+
+/* ===================== Catálogo AnimeFire ===================== */
+.catalogo-atalho { margin: -2px 0 18px; }
+.catalogo-atalho .btn { text-decoration: none; }
+.paginacao {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 24px;
+}
+.paginacao a.btn { text-decoration: none; }
+.paginacao [aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.paginacao [aria-disabled="true"]:hover { transform: none; }
+.paginacao-pontos { color: var(--texto-suave); padding: 0 2px; }
+.paginacao-atual { color: var(--texto-suave); font-size: 0.88rem; font-weight: 600; padding: 0 6px; }
 
 /* ===================== Busca e favoritos ===================== */
 .view-topo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 4px; }

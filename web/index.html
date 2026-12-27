@@ -22,7 +22,8 @@
       <button type="submit" class="busca-btn">Buscar</button>
     </form>
 
-    <nav class="acoes" aria-label="Conta e favoritos">
+    <nav class="acoes" aria-label="Catálogo, conta e favoritos">
+      <a class="nav-link" href="#/catalogo">Catálogo</a>
       <a class="fav-link" href="#/favoritos" aria-label="Meus favoritos">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7.5-4.6-10-9.2C.3 8.4 2.3 4.5 6 4.5c2.2 0 3.8 1.2 6 3.3 2.2-2.1 3.8-3.3 6-3.3 3.7 0 5.7 3.9 4 7.3-2.5 4.6-10 9.2-10 9.2z"></path></svg>
         <span id="fav-contador" class="fav-contador" hidden>0</span>
@@ -39,6 +40,9 @@
     <section id="view-home" class="view" hidden>
       <div id="hero" class="hero" hidden></div>
       <div id="generos-chips" class="chips" role="tablist" aria-label="Filtrar por gênero"></div>
+      <div class="catalogo-atalho">
+        <a class="btn btn-ghost btn-pequeno" href="#/catalogo">Ver catálogo completo (AnimeFire) →</a>
+      </div>
       <div id="discover-linhas" class="linhas"></div>
       <p id="home-carregando" class="estado">Carregando lançamentos recentes...</p>
       <div id="home-erro" class="estado" hidden></div>
@@ -54,6 +58,19 @@
       <div id="busca-grade" class="grade"></div>
       <p id="busca-carregando" class="estado" hidden>Buscando animes...</p>
       <div id="busca-vazio" class="estado" hidden></div>
+    </section>
+
+    <!-- Catálogo completo do AnimeFire (lista paginada) -->
+    <section id="view-catalogo" class="view" hidden>
+      <div class="view-topo">
+        <button class="btn-voltar" type="button" data-voltar>← Início</button>
+        <h1 class="titulo-view">Catálogo AnimeFire</h1>
+      </div>
+      <p id="catalogo-info" class="subtitulo"></p>
+      <div id="catalogo-grade" class="grade"></div>
+      <p id="catalogo-carregando" class="estado" hidden>Carregando catálogo...</p>
+      <div id="catalogo-vazio" class="estado" hidden></div>
+      <nav id="catalogo-paginacao" class="paginacao" aria-label="Páginas do catálogo" hidden></nav>
     </section>
 
     <!-- Lista de favoritos -->

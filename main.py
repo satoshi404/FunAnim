@@ -20,6 +20,7 @@ import html
 import logging
 import os
 import re
+import threading
 import time
 import unicodedata
 from contextlib import asynccontextmanager
@@ -885,8 +886,11 @@ async def search_animes(
 ):
     """Busca animes em todos os provedores (Anivault e mounts Consumet)."""
     try:
-        merged: Dict[str, AnimeInfo] = {}
-        seen: set = set()
+        # Cada API devolve a sua lista; nada é descartado por título repetido.
+        # O mesmo anime pode aparecer em várias APIs (fontes diferentes, como
+        # dublado em uma e legendado em outra), e isso é proposital.
+        api_lists: List[List[AnimeInfo]] = []
+        seen_ids: set = set()
         sources: Dict[str, Any] = {}
         for p in providers:
             try:
@@ -900,34 +904,49 @@ async def search_animes(
                 sources.update(report)
             else:
                 sources[p.name.lower()] = report.get(p.name.lower(), {})
+            lst: List[AnimeInfo] = []
             for anime in part:
-                keys = _title_keys(anime)
-                if keys & seen:
+                if not anime or not anime.id or anime.id in seen_ids:
                     continue
-                seen |= keys
-                merged[anime.id] = anime
+                seen_ids.add(anime.id)
+                anime.last_updated = datetime.now()
+                anime_cache[anime.id] = anime
+                lst.append(anime)
+            api_lists.append(lst)
+
         # Buscar também no animefire (animes dublados/legendados).
-        # Mantém os resultados do AnimeFire mesmo quando o título já existe em outro
-        # provedor: o AnimeFire tem dublado/legendado, então é uma fonte diferente.
         af_list: List[AnimeInfo] = []
         try:
             af_items = await animefire.search(q, limit=limit + offset)
-            af_seen: set = set()
             for item in af_items:
-                ai = _af_to_animeinfo(item)
-                if not ai.id or ai.id in af_seen:
+                if not isinstance(item, dict) or not item.get("id"):
                     continue
-                af_seen.add(ai.id)
+                ai = _af_to_animeinfo(item)
+                if not ai.id or ai.id in seen_ids:
+                    continue
+                seen_ids.add(ai.id)
                 ai.last_updated = datetime.now()
+                anime_cache[ai.id] = ai
                 af_list.append(ai)
-                merged[ai.id] = ai
         except Exception as e:
             logger.error(f"Search error (animefire): {e}")
 
-        # AnimeFire vem primeiro para não ser cortado pelo limite de resultados.
-        af_ids = {a.id for a in af_list}
-        results = af_list + [a for aid, a in merged.items() if aid not in af_ids]
-        results = results[:limit + offset]
+        # AnimeFire vem primeiro; depois as APIs se alternam (uma de cada vez)
+        # para todas aparecerem no resultado mesmo com limite pequeno.
+        api_lists.insert(0, af_list)
+        results: List[AnimeInfo] = []
+        idx = 0
+        while len(results) < limit + offset:
+            added = False
+            for lst in api_lists:
+                if idx < len(lst):
+                    results.append(lst[idx])
+                    added = True
+                    if len(results) >= limit + offset:
+                        break
+            if not added:
+                break
+            idx += 1
         page = results[offset:offset + limit]
         for anime in page:
             anime.last_updated = datetime.now()
@@ -969,86 +988,59 @@ async def get_episode_streams(
     episode_number: int = Path(..., ge=1, description="Número do episódio"),
     include_fallback: bool = Query(True, description="Incluir streams de fallback")
 ):
-    """Obtém streams para um episódio específico."""
-    # AnimeFire IDs não contêm dois-pontos (são slugs)
-    if ":" not in anime_id:
-        # Buscar o ID do episódio na AnimeFire
-        ep_id = None
-        cache_key_map = f"_af_map_{anime_id}"
-        if anime_id in _af_episode_cache and episode_number in _af_episode_cache[anime_id]:
-            ep_id = _af_episode_cache[anime_id][episode_number]
-        else:
-            try:
-                details = await animefire.get_details(anime_id)
-                if details:
-                    data = details.get("data", details) if isinstance(details, dict) else details
-                    if isinstance(data, dict) and data.get("episodes"):
-                        ep_map = _af_episode_map(data)
-                        _af_episode_cache[anime_id] = ep_map
-                        ep_id = ep_map.get(episode_number)
-            except Exception as err:
-                logger.error(f"AnimeFire episode lookup error: {err}")
-        if not ep_id:
-            raise HTTPException(status_code=404, detail="Episode not found in AnimeFire")
-        try:
-            af_streams = await animefire.get_episode_streams(anime_id, ep_id)
-            streams: List[StreamSource] = []
-            for s in af_streams:
-                url = s.get("url") if isinstance(s, dict) else None
-                if not url:
-                    continue
-                audio = s.get("audio", "")
-                site_name = "AnimeFire:" + ("Dublado" if audio == "dublado" else "Legendado")
-                stream_url = url
-                is_hls = ".m3u8" in url
-                # O CDN do AnimeFire entrega uma playlist HLS fMP4 com cara de imagem
-                # (.jpg). Passamos pelo proxy do backend para mandar Referer/Origin e
-                # evitar CORS; o hls.js lê a playlist e os segmentos daqui.
-                if _af_is_cdn_url(url):
-                    base_url = str(request.base_url).rstrip("/")
-                    stream_url = base_url + "/animefire/hls?url=" + quote(url, safe="")
-                    is_hls = True
-                streams.append(
-                    StreamSource(
-                        site_name=site_name,
-                        url=stream_url,
-                        is_m3u8=is_hls,
-                        quality=[audio or "auto"],
-                        servers=[],
-                        last_checked=datetime.now(),
-                    )
-                )
-            if streams:
-                episode_cache[f"{anime_id}_ep{episode_number}"] = (datetime.now(), streams)
-            streaming = AnimeEpisodeStreaming(
-                anime_id=anime_id,
-                episode_number=episode_number,
-                streams=streams,
-                fallback_streams=streams[1:] if include_fallback else [],
-                primary_stream=streams[0] if streams else None,
-                all_sources_available=bool(streams),
-                last_scraped=datetime.now(),
-            )
-            return streaming.to_dict()
-        except Exception as e:
-            logger.error(f"AnimeFire streams error: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
-    # Lógica existente para Consumet/Anivault
-    anime = await _get_anime(anime_id)
-    if not anime:
-        raise HTTPException(status_code=404, detail="Anime not found")
+    """Obtém streams do episódio em todas as APIs (AnimeFire, Anivault, Consumet).
 
+    As APIs trabalham juntas: o anime aberto por uma API também busca fontes nas
+    outras, então o seletor de fonte mostra todas as opções (dublado/legendado).
+    """
     cache_key = f"{anime_id}_ep{episode_number}"
     hit = episode_cache.get(cache_key)
     if hit and is_fresh(hit[0], 1800):
         streams = hit[1]
     else:
-        try:
-            p = _provider_for(anime.id)
-            streams = await p.get_episode_streams(anime, episode_number) if p else []
-        except Exception as e:
-            logger.error(f"Get episode streams error: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+        # AnimeFire IDs não contêm dois-pontos (são slugs)
+        is_af = ":" not in anime_id
+        anime = await _get_anime(anime_id)
+        if anime is None and not is_af:
+            raise HTTPException(status_code=404, detail="Anime not found")
+
+        direct_anivault = anime_id.startswith("anivault:")
+        tasks = [_af_streams_for_anime(request, anime, episode_number, direct_slug=anime_id if is_af else None)]
+        names = ["animefire"]
+        if anime is not None:
+            tasks.append(_anivault_streams_for_anime(anime, episode_number, direct=direct_anivault))
+            names.append("anivault")
+            tasks.append(_consumet_streams_for_anime(anime, episode_number))
+            names.append("consumet")
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        by_api: Dict[str, List[StreamSource]] = {}
+        for name, res in zip(names, results):
+            if isinstance(res, Exception):
+                logger.warning("Fontes de %s falharam para %s: %s", name, anime_id, res)
+                continue
+            by_api[name] = res or []
+
+        # A API do anime aberto vem primeiro; as outras complementam as fontes.
+        if is_af or anime is None:
+            order = ["animefire", "anivault", "consumet"]
+        elif direct_anivault:
+            order = ["anivault", "animefire", "consumet"]
+        else:
+            order = ["consumet", "animefire", "anivault"]
+
+        streams = []
+        seen_keys: set = set()
+        for name in order:
+            for s in by_api.get(name, []):
+                key = (s.site_name, s.url)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                streams.append(s)
+
+        if is_af and anime is None and not streams:
+            raise HTTPException(status_code=404, detail="Episode not found in AnimeFire")
         if streams:
             episode_cache[cache_key] = (datetime.now(), streams)
 
@@ -1309,19 +1301,49 @@ ANIMEFIRE_BASE = "https://api.animefire.one"
 class AnimeFireClient:
     def __init__(self):
         self.base = ANIMEFIRE_BASE
+        # Uma única sessão do cloudscraper é criada e reutilizada em todas as
+        # chamadas (API, playlist e cada segmento do vídeo). Assim os cookies do
+        # Cloudflare e as conexões são reaproveitados, sem refazer o desafio a
+        # cada segmento.
+        self._scraper = None
+        self._scraper_lock = threading.Lock()
+
+    def _get_scraper(self):
+        """Devolve a sessão única do cloudscraper, criando-a na primeira vez."""
+        if self._scraper is None:
+            with self._scraper_lock:
+                if self._scraper is None:
+                    import cloudscraper
+                    from requests.adapters import HTTPAdapter
+                    scraper = cloudscraper.create_scraper(
+                        browser="chrome",
+                        delay=5,
+                    )
+                    # Pool maior para os segmentos HLS baixados em paralelo.
+                    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=32)
+                    scraper.mount("https://", adapter)
+                    scraper.mount("http://", adapter)
+                    self._scraper = scraper
+        return self._scraper
+
+    def close(self):
+        """Fecha a sessão única do cloudscraper (chamado ao encerrar o servidor)."""
+        with self._scraper_lock:
+            if self._scraper is not None:
+                try:
+                    self._scraper.close()
+                except Exception:
+                    pass
+                self._scraper = None
 
     def _sync_get_json(self, path: str, **kwargs) -> Optional[dict]:
-        import cloudscraper
         from urllib.parse import urlencode
         try:
             proxy = None
             proxy_env = os.getenv("ANIMEFIRE_PROXY")
             if proxy_env:
                 proxy = {"http": proxy_env, "https": proxy_env}
-            scraper = cloudscraper.create_scraper(
-                browser="chrome",
-                delay=5,
-            )
+            scraper = self._get_scraper()
             # Sem User-Agent próprio: o cloudscraper já envia o UA do navegador.
             headers = {
                 "Accept": "application/json, text/plain, */*",
@@ -1391,13 +1413,12 @@ class AnimeFireClient:
 
     def _sync_fetch_bytes(self, url: str) -> Optional[tuple]:
         """Baixa uma URL do CDN de vídeo (playlist/segmento) com os headers do AnimeFire."""
-        import cloudscraper
         try:
             proxy = None
             proxy_env = os.getenv("ANIMEFIRE_PROXY")
             if proxy_env:
                 proxy = {"http": proxy_env, "https": proxy_env}
-            scraper = cloudscraper.create_scraper(browser="chrome", delay=5)
+            scraper = self._get_scraper()
             headers = {
                 "Accept": "*/*",
                 "Referer": "https://animefire.io/",
@@ -1423,7 +1444,7 @@ animefire = AnimeFireClient()
 
 @app.on_event("shutdown")
 async def animefire_shutdown():
-    pass  # Cliente aiohttp é criado por sessão
+    animefire.close()
 
 
 _AF_CDN_HOSTS = ("akumast.net",)
@@ -1579,8 +1600,11 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
     # Gêneros - animefire já tem como lista
     genres = af_anime.get("genres", []) or []
     
-    # Título
-    title = _af_title_to_pt(af_anime.get("titles", {}))
+    # Títulos
+    titles = af_anime.get("titles", {}) or {}
+    title = _af_title_to_pt(titles)
+    title_english = titles.get("US") or titles.get("EN") or None
+    title_japanese = titles.get("JP") or None
     
     # Status
     status = _af_status(af_anime.get("status", "unknown"))
@@ -1608,11 +1632,14 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
         except:
             year = None
     
+    source_metadata: Dict[str, Any] = {"site": "AnimeFire"}
+    if audio:
+        source_metadata["audio"] = audio
     return AnimeInfo(
         id=af_anime.get("id", ""),
         title=title,
-        title_japanese=None,
-        title_english=None,
+        title_japanese=title_japanese,
+        title_english=title_english,
         synopsis=synopsis,
         image_url=image_url,
         type="TV",
@@ -1620,6 +1647,7 @@ def _af_to_animeinfo(af_anime: dict) -> AnimeInfo:
         status=status,
         genres=genres,
         year=year,
+        source_metadata=source_metadata,
     )
 
 AF_DISCOVER_PAGES = 5  # 5 páginas x 30 = até 150 animes por seção
@@ -1647,6 +1675,183 @@ async def _buscar_animefire_secoes(pages: int = AF_DISCOVER_PAGES) -> Dict[str, 
         if "legendado" in audio:
             legendados.append(ai)
     return {"dublados": dublados, "legendados": legendados}
+
+
+# ==================== FONTES DE TODAS AS APIS ====================
+# Cada anime pode ter fontes em qualquer API. Ao abrir um episódio, buscamos
+# AnimeFire, Anivault e Consumet e juntamos tudo no seletor de fontes.
+
+_af_slug_cache: Dict[str, tuple] = {}   # id do anime -> (quando, slug AnimeFire)
+_av_match_cache: Dict[str, tuple] = {}  # id do anime -> (quando, AnimeInfo Anivault)
+
+
+def _anime_title_refs(anime: AnimeInfo) -> List[str]:
+    """Títulos do anime usados para procurá-lo nas outras APIs."""
+    refs: List[str] = []
+    for t in (anime.title, anime.title_english, anime.title_japanese):
+        if t and norm_title(t) and t not in refs:
+            refs.append(t)
+    return refs
+
+
+def _title_ratio(a: Optional[str], b: Optional[str]) -> float:
+    na, nb = norm_title(a), norm_title(b)
+    if not na or not nb:
+        return 0.0
+    return difflib.SequenceMatcher(None, na, nb).ratio()
+
+
+def _best_title_match(anime: AnimeInfo, candidates: List[AnimeInfo], threshold: float = 0.62) -> Optional[AnimeInfo]:
+    """Escolhe o candidato de outra API com o título mais parecido."""
+    refs = _anime_title_refs(anime)
+    if not refs:
+        return None
+    best: Optional[AnimeInfo] = None
+    best_ratio = 0.0
+    for cand in candidates:
+        cand_refs = _anime_title_refs(cand)
+        if not cand_refs:
+            continue
+        ratio = max(_title_ratio(r, c) for r in refs for c in cand_refs)
+        if ratio > best_ratio:
+            best, best_ratio = cand, ratio
+    if best is not None and best_ratio >= threshold:
+        return best
+    return None
+
+
+async def _af_streams_for_anime(
+    request: Request,
+    anime: Optional[AnimeInfo],
+    episode_number: int,
+    direct_slug: Optional[str] = None,
+) -> List[StreamSource]:
+    """Streams do AnimeFire: direto pelo slug ou procurando o anime pelo título."""
+    slug = direct_slug
+    if not slug:
+        if anime is None:
+            return []
+        hit = _af_slug_cache.get(anime.id)
+        if hit and is_fresh(hit[0], 3600):
+            slug = hit[1]
+        else:
+            for q in _anime_title_refs(anime)[:2]:
+                try:
+                    items = await animefire.search(q, limit=10)
+                except Exception as e:
+                    logger.warning("AnimeFire busca falhou (%s): %s", q, e)
+                    items = []
+                cands: List[AnimeInfo] = []
+                for item in items:
+                    if isinstance(item, dict) and item.get("id"):
+                        ai = _af_to_animeinfo(item)
+                        if ai.id:
+                            cands.append(ai)
+                best = _best_title_match(anime, cands)
+                if best and best.id:
+                    slug = best.id
+                    _af_slug_cache[anime.id] = (datetime.now(), slug)
+                    break
+        if not slug:
+            return []
+
+    ep_map = _af_episode_cache.get(slug)
+    if not ep_map or episode_number not in ep_map:
+        try:
+            details = await animefire.get_details(slug)
+        except Exception as e:
+            logger.warning("AnimeFire detalhes falharam (%s): %s", slug, e)
+            return []
+        data = details.get("data", details) if isinstance(details, dict) else details
+        if not isinstance(data, dict) or not data.get("episodes"):
+            return []
+        ep_map = _af_episode_map(data)
+        _af_episode_cache[slug] = ep_map
+    ep_id = ep_map.get(episode_number)
+    if not ep_id:
+        return []
+
+    try:
+        af_streams = await animefire.get_episode_streams(slug, ep_id)
+    except Exception as e:
+        logger.warning("AnimeFire streams falharam (%s ep %s): %s", slug, episode_number, e)
+        return []
+
+    base_url = str(request.base_url).rstrip("/")
+    out: List[StreamSource] = []
+    for s in af_streams:
+        url = s.get("url") if isinstance(s, dict) else None
+        if not url:
+            continue
+        audio = s.get("audio", "")
+        site_name = "AnimeFire:" + ("Dublado" if audio == "dublado" else "Legendado")
+        stream_url = url
+        is_hls = ".m3u8" in url
+        # O CDN do AnimeFire entrega uma playlist HLS fMP4 com cara de imagem
+        # (.jpg). Passamos pelo proxy do backend para mandar Referer/Origin e
+        # evitar CORS; o hls.js lê a playlist e os segmentos daqui.
+        if _af_is_cdn_url(url):
+            stream_url = base_url + "/animefire/hls?url=" + quote(url, safe="")
+            is_hls = True
+        out.append(
+            StreamSource(
+                site_name=site_name,
+                url=stream_url,
+                is_m3u8=is_hls,
+                quality=[audio or "auto"],
+                servers=[],
+                last_checked=datetime.now(),
+            )
+        )
+    return out
+
+
+async def _anivault_streams_for_anime(
+    anime: AnimeInfo,
+    episode_number: int,
+    direct: bool = False,
+) -> List[StreamSource]:
+    """Streams da Anivault: direto pelo id AniList ou procurando pelo título."""
+    if anivault_provider is None:
+        return []
+    if direct:
+        try:
+            return await anivault_provider.get_episode_streams(anime, episode_number)
+        except Exception as e:
+            logger.warning("Anivault streams falharam para %s: %s", anime.id, e)
+            return []
+    hit = _av_match_cache.get(anime.id)
+    matched = hit[1] if hit and is_fresh(hit[0], 3600) else None
+    if matched is None:
+        for q in _anime_title_refs(anime)[:2]:
+            try:
+                cands = await anivault_provider.search(q, limit=10)
+            except Exception as e:
+                logger.warning("Anivault busca falhou (%s): %s", q, e)
+                continue
+            best = _best_title_match(anime, cands, threshold=0.65)
+            if best:
+                matched = best
+                _av_match_cache[anime.id] = (datetime.now(), best)
+                break
+    if matched is None:
+        return []
+    try:
+        return await anivault_provider.get_episode_streams(matched, episode_number)
+    except Exception as e:
+        logger.warning("Anivault streams falharam para %s: %s", anime.id, e)
+        return []
+
+
+async def _consumet_streams_for_anime(anime: AnimeInfo, episode_number: int) -> List[StreamSource]:
+    """Streams do Consumet: direto pelo id ou resolvendo pelos ids externos/títulos."""
+    if consumet_provider is None:
+        return []
+    try:
+        return await consumet_provider.get_episode_streams(anime, episode_number)
+    except Exception as e:
+        logger.warning("Consumet streams falharam para %s: %s", anime.id, e)
+        return []
 
 
 # ==================== SITE (ARQUIVOS ESTÁTICOS) ====================

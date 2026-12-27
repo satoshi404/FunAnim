@@ -329,9 +329,19 @@
     return btn;
   }
 
+  function fonteAnime(anime) {
+    const meta = anime && anime.source_metadata;
+    if (!meta || typeof meta !== "object") return "";
+    const site = typeof meta.site === "string" ? meta.site : "";
+    const audio = typeof meta.audio === "string" ? meta.audio : "";
+    if (!site) return "";
+    return audio ? site + " · " + audio : site;
+  }
+
   function cardAnime(anime) {
     const titulo = anime.title || "Sem título";
     const score = Number(anime.rating);
+    const fonte = fonteAnime(anime);
     const card = h("article", { class: "card", tabindex: "0", role: "link", "aria-label": "Ver detalhes de " + titulo },
       h("div", { class: "card-poster" },
         imagemOuFallback(anime.image_url, titulo),
@@ -339,7 +349,8 @@
         botaoFavoritoCard(anime)
       ),
       h("h3", { class: "card-titulo", title: titulo }, titulo),
-      h("p", { class: "card-meta" }, metaCurta(anime))
+      h("p", { class: "card-meta" }, metaCurta(anime)),
+      fonte ? h("p", { class: "card-fonte", title: fonte }, fonte) : null
     );
     const abrir = () => { location.hash = "#/anime/" + encodeURIComponent(anime.id); };
     card.addEventListener("click", (ev) => { if (!ev.target.closest(".card-fav")) abrir(); });
@@ -504,7 +515,7 @@
     carregando.textContent = "Buscando animes...";
 
     try {
-      const resp = await fetch("/search?q=" + encodeURIComponent(q) + "&limit=24", { headers: { Accept: "application/json" } });
+      const resp = await fetch("/search?q=" + encodeURIComponent(q) + "&limit=50", { headers: { Accept: "application/json" } });
       if (seq !== buscaSeq) return;
       if (!resp.ok) throw new Error("HTTP " + resp.status);
       const data = await resp.json();
@@ -538,6 +549,93 @@
       vazio.replaceChildren(
         h("p", {}, "Não foi possível fazer a busca. Verifique se a API está rodando."),
         h("button", { class: "btn btn-primario", type: "button", onclick: () => carregarBusca(q) }, "Tentar novamente")
+      );
+    }
+  }
+
+  // ===================== Catálogo AnimeFire (lista paginada) =====================
+  let catalogoSeq = 0;
+
+  function renderPaginacao(pagina, ultima) {
+    const nav = $("#catalogo-paginacao");
+    if (!nav) return;
+    if (!Number.isFinite(ultima) || ultima <= 1) {
+      nav.hidden = true;
+      nav.replaceChildren();
+      return;
+    }
+    nav.hidden = false;
+
+    const item = (destino, texto, atual) => {
+      if (atual) return h("span", { class: "btn btn-pequeno btn-primario", "aria-current": "page" }, texto);
+      if (!destino) return h("span", { class: "btn btn-pequeno btn-ghost", "aria-disabled": "true" }, texto);
+      return h("a", { class: "btn btn-pequeno btn-ghost", href: destino, rel: texto === "Primeira" || texto === "Última" ? "" : null }, texto);
+    };
+
+    const paginas = [item(pagina > 1 ? (pagina - 1 === 1 ? "#/catalogo" : "#/catalogo/" + (pagina - 1)) : null, "← Anterior", false)];
+    const inicio = Math.max(1, pagina - 2);
+    const fim = Math.min(ultima, pagina + 2);
+    if (inicio > 1) paginas.push(item("#/catalogo", "1", false), inicio > 2 ? h("span", { class: "paginacao-pontos" }, "…") : null);
+    for (let n = inicio; n <= fim; n++) {
+      paginas.push(item("#/catalogo/" + n, String(n), n === pagina));
+    }
+    if (fim < ultima) paginas.push(fim < ultima - 1 ? h("span", { class: "paginacao-pontos" }, "…") : null, item("#/catalogo/" + ultima, String(ultima), false));
+    paginas.push(item(pagina < ultima ? "#/catalogo/" + (pagina + 1) : null, "Próxima →", false));
+
+    nav.replaceChildren(
+      ...paginas,
+      h("span", { class: "paginacao-atual" }, "Página " + pagina + " de " + ultima)
+    );
+  }
+
+  async function carregarCatalogo(pagina) {
+    const seq = ++catalogoSeq;
+    const grade = $("#catalogo-grade");
+    const info = $("#catalogo-info");
+    const carregando = $("#catalogo-carregando");
+    const vazio = $("#catalogo-vazio");
+    const pag = $("#catalogo-paginacao");
+    vazio.hidden = true;
+    pag.hidden = true;
+    pag.replaceChildren();
+    info.textContent = "";
+    grade.replaceChildren();
+    carregando.hidden = false;
+    carregando.className = "estado";
+    carregando.textContent = "Carregando catálogo do AnimeFire...";
+
+    try {
+      const resp = await fetch("/animefire/catalogo?page=" + encodeURIComponent(pagina), { headers: { Accept: "application/json" } });
+      if (seq !== catalogoSeq) return;
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      if (seq !== catalogoSeq) return;
+      const animes = (Array.isArray(data.animes) ? data.animes : []).filter((a) => a && a.id);
+      const paginaAtual = Number(data.page) > 0 ? Number(data.page) : pagina;
+      const ultima = Number(data.last_page) || paginaAtual;
+      const total = Number(data.total);
+      carregando.hidden = true;
+      if (!animes.length) {
+        vazio.hidden = false;
+        vazio.className = "estado";
+        vazio.replaceChildren(
+          h("p", {}, "Nenhum anime encontrado nesta página."),
+          h("a", { class: "btn btn-primario", href: "#/catalogo" }, "Voltar à primeira página")
+        );
+        return;
+      }
+      info.textContent = "Página " + paginaAtual + " de " + ultima
+        + (Number.isFinite(total) && total > 0 ? " · " + total + " animes no total" : "")
+        + " · Dublados e legendados";
+      grade.replaceChildren(...animes.map((a) => cardAnime(a)));
+      renderPaginacao(paginaAtual, ultima);
+    } catch (_) {
+      if (seq !== catalogoSeq) return;
+      carregando.hidden = false;
+      carregando.className = "estado estado-erro";
+      carregando.replaceChildren(
+        h("p", {}, "Não foi possível carregar o catálogo do AnimeFire."),
+        h("button", { class: "btn btn-primario", type: "button", onclick: () => carregarCatalogo(pagina) }, "Tentar novamente")
       );
     }
   }
@@ -979,7 +1077,12 @@
       if (conteudo) conteudo.replaceChildren();
       $("#anime-carregando").hidden = true;
 
-      if (secao === "busca" && valor) {
+      if (secao === "catalogo") {
+        mostrarView("catalogo");
+        let pagina = parseInt(valor, 10);
+        if (!Number.isInteger(pagina) || pagina < 1) pagina = 1;
+        carregarCatalogo(pagina);
+      } else if (secao === "busca" && valor) {
         mostrarView("busca");
         $("#campo-busca").value = valor;
         carregarBusca(valor);
